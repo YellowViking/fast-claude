@@ -1,0 +1,204 @@
+// Fast Opus entry point: wires the Copilot provider, the Claude agent shim manager, the status bar,
+// legacy-setup detection and commands, and returns the public API.
+import * as path from 'node:path';
+import * as vscode from 'vscode';
+import { createFastOpusApi, type FastOpusApi } from './api';
+import { API_KEY_SECRET, COMMANDS, registerCommands, type CommandHost } from './commands';
+import {
+  CONFIG_SECTION,
+  PROVIDER_SETTING_KEYS,
+  SETTINGS,
+  baseUrlProblem,
+  readClaudeAgentFastMode,
+  readLegacyWarnings,
+  readProviderConfig,
+} from './config';
+import { describeError, type Logger } from './log';
+import { notifyLegacyOnce } from './legacyUi';
+import { createOutputLogger } from './outputLog';
+import { registerFastOpusProvider, type ProviderHandle } from './provider';
+import { ClaudeAgentShimManager, type ShimStatus, type UserEnvVar } from './shim';
+import { FastOpusStatusBar } from './statusBar';
+import { userDataPathFromGlobalStorage } from './hostPaths';
+
+/**
+ * Extension tests (ExtensionMode.Test) must never read or write the real user environment or the
+ * real %LOCALAPPDATA%/fast-opus, so they get an in-memory env var store.
+ */
+function createMemoryUserEnvVar(): UserEnvVar {
+  const values = new Map<string, string>();
+  return {
+    automatic: true,
+    get: async (name) => values.get(name),
+    set: async (name, value) => {
+      values.set(name, value);
+    },
+    unset: async (name) => {
+      values.delete(name);
+    },
+  };
+}
+
+/** Background SDK downloads give up after this long (they are retried at the next start). */
+const BACKGROUND_UPKEEP_TIMEOUT_MS = 30 * 60_000;
+/** Window focus re-reads the shim status (shim.log, env var) at most this often. */
+const FOCUS_REFRESH_MS = 30_000;
+
+class FastOpusController implements CommandHost, vscode.Disposable {
+  readonly provider: ProviderHandle;
+  readonly shim: ClaudeAgentShimManager;
+  private readonly statusBar: FastOpusStatusBar;
+  private readonly disposables: vscode.Disposable[] = [];
+  /** Aborted on deactivate, so a background download does not outlive the extension host. */
+  private readonly lifetime = new AbortController();
+  private shimStatusInFlight: Promise<ShimStatus> | undefined;
+  private lastShimStatus: ShimStatus | undefined;
+  private lastShimStatusAt = 0;
+
+  constructor(
+    readonly context: vscode.ExtensionContext,
+    readonly channel: vscode.LogOutputChannel,
+    readonly log: Logger,
+  ) {
+    const config = (): vscode.WorkspaceConfiguration => vscode.workspace.getConfiguration(CONFIG_SECTION);
+
+    this.provider = registerFastOpusProvider({
+      log,
+      credentials: { getStoredApiKey: () => Promise.resolve(context.secrets.get(API_KEY_SECRET)) },
+      getConfig: () => readProviderConfig(config()),
+    });
+
+    const testMode = context.extensionMode === vscode.ExtensionMode.Test;
+    this.shim = new ClaudeAgentShimManager({
+      log,
+      appRoot: vscode.env.appRoot,
+      userDataPath: userDataPathFromGlobalStorage(context.globalStorageUri.fsPath),
+      logsDir: context.logUri.fsPath,
+      extensionVersion: String((context.extension.packageJSON as { version?: unknown }).version ?? '0.0.0'),
+      ...(testMode ? { home: path.join(context.globalStorageUri.fsPath, 'test-home'), envVar: createMemoryUserEnvVar() } : {}),
+    });
+
+    this.statusBar = new FastOpusStatusBar(this.provider, COMMANDS.showStatus);
+    this.disposables.push(
+      this.provider,
+      this.statusBar,
+      this.provider.onDidChangeSpeedState(() => this.statusBar.render()),
+      context.secrets.onDidChange((e) => {
+        // Another key may belong to an account with fast mode or spare capacity: clear the sticky state.
+        if (e.key === API_KEY_SECRET) this.provider.refresh('credentials');
+      }),
+      vscode.workspace.onDidChangeConfiguration((e) => this.onConfigChanged(e)),
+      vscode.window.onDidChangeWindowState((e) => {
+        if (!e.focused) return;
+        this.statusBar.render();
+        // Agent sessions write shim.log in another process; re-read it so the tooltip is not stale.
+        if (Date.now() - this.lastShimStatusAt > FOCUS_REFRESH_MS) {
+          void this.refreshShimStatus().catch((err) => this.log.warn(`Shim status refresh failed: ${describeError(err)}`));
+        }
+      }),
+      ...registerCommands(this),
+    );
+
+    const problem = baseUrlProblem(config());
+    if (problem) log.warn(problem);
+  }
+
+  /** Background upkeep after activation. Never throws. */
+  async startBackgroundTasks(): Promise<void> {
+    try {
+      const status = await this.refreshShimStatus();
+      // 'error' is included on purpose: missing or damaged shim/store files leave the Claude agent
+      // unable to load its SDK, and ensureUpToDate rebuilds them (it checks the env var itself).
+      if (status.state === 'active' || status.state === 'pending-restart' || status.state === 'error') {
+        const fastMode = (): boolean => readClaudeAgentFastMode(vscode.workspace.getConfiguration(CONFIG_SECTION));
+        const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(BACKGROUND_UPKEEP_TIMEOUT_MS)]);
+        try {
+          await this.shim.ensureUpToDate((msg) => this.log.info(`[shim] ${msg}`), signal, { fastMode: fastMode() });
+        } finally {
+          // After upkeep, so a regenerated config always ends up matching the setting.
+          await this.shim.setFastMode(fastMode());
+        }
+        await this.refreshShimStatus();
+      }
+    } catch (err) {
+      if (this.lifetime.signal.aborted) return;
+      this.log.error('Claude agent shim upkeep failed', err);
+    }
+    try {
+      if (readLegacyWarnings(vscode.workspace.getConfiguration(CONFIG_SECTION))) await notifyLegacyOnce(this.context, this.log);
+    } catch (err) {
+      this.log.warn(`Legacy setup check failed: ${describeError(err)}`);
+    }
+  }
+
+  refreshShimStatus(): Promise<ShimStatus> {
+    // Coalesce: status() may spawn PowerShell to read the user environment.
+    this.shimStatusInFlight ??= this.shim
+      .status()
+      .then((status) => {
+        if (this.lastShimStatus?.state !== status.state) this.log.info(`Claude agent shim state: ${status.state}`);
+        this.lastShimStatus = status;
+        this.lastShimStatusAt = Date.now();
+        this.statusBar.setShimStatus(status);
+        return status;
+      })
+      .finally(() => {
+        this.shimStatusInFlight = undefined;
+      });
+    return this.shimStatusInFlight;
+  }
+
+  private onConfigChanged(e: vscode.ConfigurationChangeEvent): void {
+    const affects = (key: string): boolean => e.affectsConfiguration(`${CONFIG_SECTION}.${key}`);
+    if (PROVIDER_SETTING_KEYS.some(affects)) {
+      const problem = baseUrlProblem(vscode.workspace.getConfiguration(CONFIG_SECTION));
+      if (problem) this.log.warn(problem);
+      this.provider.refresh('config');
+      this.statusBar.render();
+    }
+    if (affects(SETTINGS.claudeAgentFastMode)) void this.applyClaudeAgentFastMode();
+  }
+
+  private async applyClaudeAgentFastMode(): Promise<void> {
+    try {
+      const status = await this.refreshShimStatus();
+      // After "Disable", the shim stays loaded until restart; the setting must not switch it back on.
+      if (status.state !== 'active' && status.state !== 'pending-restart' && status.state !== 'error') return;
+      await this.shim.setFastMode(readClaudeAgentFastMode(vscode.workspace.getConfiguration(CONFIG_SECTION)));
+      await this.refreshShimStatus();
+    } catch (err) {
+      this.log.error('Could not apply fastOpus.claudeAgent.fastMode to the shim', err);
+    }
+  }
+
+  dispose(): void {
+    this.lifetime.abort(new Error('Fast Opus is shutting down.'));
+    for (const d of this.disposables.splice(0).reverse()) {
+      try {
+        d.dispose();
+      } catch (err) {
+        this.log.warn(`Dispose failed: ${describeError(err)}`);
+      }
+    }
+  }
+}
+
+export function activate(context: vscode.ExtensionContext): FastOpusApi {
+  const channel = vscode.window.createOutputChannel('Fast Opus', { log: true });
+  context.subscriptions.push(channel);
+  const log = createOutputLogger(channel);
+  log.info(`Fast Opus ${String((context.extension.packageJSON as { version?: unknown }).version)} activating (VS Code ${vscode.version}).`);
+
+  const controller = new FastOpusController(context, channel, log);
+  context.subscriptions.push(controller);
+  void controller.startBackgroundTasks();
+
+  return createFastOpusApi({
+    getSpeedState: () => controller.provider.getSpeedState(),
+    getShimStatus: () => controller.refreshShimStatus(),
+  });
+}
+
+export function deactivate(): void {
+  // Everything is disposed through context.subscriptions.
+}

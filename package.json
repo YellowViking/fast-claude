@@ -1,0 +1,218 @@
+{
+  "name": "fast-opus",
+  "displayName": "Fast Opus",
+  "description": "Claude Opus 5.5 fast mode (speed: \"fast\") for GitHub Copilot Chat and for VS Code's Claude agent (Claude Agent SDK).",
+  "version": "0.1.0",
+  "publisher": "local",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YellowViking/fast-opus.git"
+  },
+  "homepage": "https://github.com/YellowViking/fast-opus#readme",
+  "bugs": {
+    "url": "https://github.com/YellowViking/fast-opus/issues"
+  },
+  "private": true,
+  "engines": {
+    "vscode": "^1.150.0"
+  },
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "agentsWindow": {
+      "supported": true
+    }
+  },
+  "contributes": {
+    "languageModelChatProviders": [
+      {
+        "vendor": "fast-opus",
+        "displayName": "Fast Opus"
+      }
+    ],
+    "commands": [
+      {
+        "command": "fastOpus.setApiKey",
+        "title": "Set Anthropic API Key",
+        "category": "Fast Opus"
+      },
+      {
+        "command": "fastOpus.clearApiKey",
+        "title": "Clear Anthropic API Key",
+        "category": "Fast Opus"
+      },
+      {
+        "command": "fastOpus.showStatus",
+        "title": "Show Status",
+        "category": "Fast Opus"
+      },
+      {
+        "command": "fastOpus.claudeAgent.enable",
+        "title": "Enable Fast Mode for Claude Agent",
+        "category": "Fast Opus"
+      },
+      {
+        "command": "fastOpus.claudeAgent.disable",
+        "title": "Disable Fast Mode for Claude Agent",
+        "category": "Fast Opus"
+      },
+      {
+        "command": "fastOpus.claudeAgent.repair",
+        "title": "Repair Claude Agent Shim",
+        "category": "Fast Opus"
+      },
+      {
+        "command": "fastOpus.testFastMode",
+        "title": "Test Fast Mode (Sends One Billed Request)",
+        "category": "Fast Opus"
+      },
+      {
+        "command": "fastOpus.benchmark",
+        "title": "Benchmark Fast vs Standard (Sends Two Billed Requests)",
+        "category": "Fast Opus"
+      },
+      {
+        "command": "fastOpus.showLog",
+        "title": "Show Log",
+        "category": "Fast Opus"
+      },
+      {
+        "command": "fastOpus.showLegacyReport",
+        "title": "Show Legacy Setup Report",
+        "category": "Fast Opus"
+      }
+    ],
+    "configuration": {
+      "title": "Fast Opus",
+      "properties": {
+        "fastOpus.copilot.effort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "enumDescriptions": [
+            "Fastest, least thinking.",
+            "The API default for Opus 5.5.",
+            "Recommended for agentic coding.",
+            "More thinking for hard problems.",
+            "Most thinking, slowest and most expensive."
+          ],
+          "default": "high",
+          "scope": "application",
+          "markdownDescription": "Default effort (`output_config.effort`) for the Fast Opus models in Copilot Chat. The model picker's \"configure model\" menu (and an agent session's reasoning effort) overrides it per model. Application scope, so a workspace cannot raise it."
+        },
+        "fastOpus.copilot.maxInputTokens": {
+          "type": "integer",
+          "default": 200000,
+          "scope": "application",
+          "minimum": 8000,
+          "maximum": 1000000,
+          "markdownDescription": "Context budget advertised to Copilot. Copilot fills prompts up to this size before summarizing, so it is also a cost guard: fast mode bills $8 per million input tokens. Opus 5.5 supports up to 1,000,000. Application scope, so a workspace cannot raise it."
+        },
+        "fastOpus.copilot.maxOutputTokens": {
+          "type": "integer",
+          "default": 64000,
+          "scope": "application",
+          "minimum": 1024,
+          "maximum": 128000,
+          "markdownDescription": "`max_tokens` per request. Requests always stream. Opus 5.5 supports up to 128,000. Application scope, so a workspace cannot raise it."
+        },
+        "fastOpus.copilot.showThinking": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "markdownDescription": "Stream summarized thinking into Copilot Chat (`thinking.display: \"summarized\"`). When off, thinking still happens but is omitted from the response."
+        },
+        "fastOpus.copilot.showStandardModel": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "markdownDescription": "Also offer **Claude Opus 5.5 (Standard)**, which never requests fast mode."
+        },
+        "fastOpus.fallbackToStandard": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "markdownDescription": "When fast mode is rate-limited (429), overloaded (529) or not available for your account, retry once at standard speed before any output, and stay on standard speed for the cooldown the API asks for (default 60 s, at most 15 min). A 429 asking to wait 3 s or less is waited out once at fast speed first, and transient errors (5xx, timeouts, dropped connections) are retried at fast speed. Applies to Copilot Chat; the Claude agent has its own built-in fallback."
+        },
+        "fastOpus.refusalFallback": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "markdownDescription": "Ask the API to retry a refused request on a fallback model server-side (`fallbacks: \"default\"`, beta `server-side-fallback-2026-07-01`)."
+        },
+        "fastOpus.baseUrl": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "pattern": "^$|^https?://[^\\s]+$",
+          "patternErrorMessage": "Enter an absolute http(s) URL, or leave empty for https://api.anthropic.com.",
+          "markdownDescription": "Anthropic API base URL for the Copilot models. Empty means `https://api.anthropic.com`. `ANTHROPIC_BASE_URL` from the environment is deliberately ignored. Application scope, so a workspace cannot redirect your API key."
+        },
+        "fastOpus.claudeAgent.fastMode": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "markdownDescription": "Fast mode for VS Code's built-in Claude agent, once enabled with **Fast Opus: Enable Fast Mode for Claude Agent**. Toggling this applies to Claude agent sessions started afterwards, without a restart; a chat that is already open keeps its mode until you start a new chat."
+        },
+        "fastOpus.legacyWarnings": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "markdownDescription": "Warn once about leftovers from earlier fast-mode setups (duplicate model extensions, local proxies, fast-mode hacks in `~/.claude/settings.json`). Fast Opus only reads these, never changes them."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "bundle": "node esbuild.mjs",
+    "build": "npm run compile && npm run bundle",
+    "test": "npm run compile && node --test --test-reporter=spec \"out/test/unit/**/*.test.js\"",
+    "test:sdk": "npm run compile && node --test --test-concurrency=1 --test-reporter=spec \"out/test/integration/**/*.test.js\"",
+    "test:vscode": "npm run build && node out/test/vscode/run.js",
+    "test:all": "npm test && npm run test:sdk && npm run test:vscode",
+    "vscode:prepublish": "node esbuild.mjs --production",
+    "vscode:uninstall": "node ./dist/uninstall.js",
+    "package": "vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.18.0",
+    "tar": "7.5.24"
+  },
+  "devDependencies": {
+    "@types/mocha": "10.0.10",
+    "@types/node": "22.20.7",
+    "@types/vscode": "1.146.0",
+    "@vscode/test-electron": "3.1.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
+    "mocha": "12.0.3",
+    "typescript": "7.0.2"
+  },
+  "extensionKind": [
+    "ui"
+  ],
+  "keywords": [
+    "claude",
+    "anthropic",
+    "opus",
+    "fast mode",
+    "copilot",
+    "language model"
+  ]
+}

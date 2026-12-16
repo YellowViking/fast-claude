@@ -1,0 +1,369 @@
+// Command handlers and the "Show Status" quick pick.
+import * as vscode from 'vscode';
+import { CONFIG_SECTION, SETTINGS, readClaudeAgentFastMode, readProviderConfig } from './config';
+import { describeError, type Logger } from './log';
+import { showLegacyReport } from './legacyUi';
+import type { BenchmarkResult, ProviderHandle } from './provider';
+import { DEFAULT_BASE_URL } from './provider/types';
+import { redactSecrets } from './redact';
+import { SDK_ROOT_ENV_VAR, type ClaudeAgentShimManager, type ShimStatus } from './shim';
+import { describeLastRequest, describeShimActivity, describeShimState, describeSpeedState } from './statusText';
+
+export const COMMANDS = {
+  setApiKey: 'fastOpus.setApiKey',
+  clearApiKey: 'fastOpus.clearApiKey',
+  showStatus: 'fastOpus.showStatus',
+  claudeAgentEnable: 'fastOpus.claudeAgent.enable',
+  claudeAgentDisable: 'fastOpus.claudeAgent.disable',
+  claudeAgentRepair: 'fastOpus.claudeAgent.repair',
+  testFastMode: 'fastOpus.testFastMode',
+  benchmark: 'fastOpus.benchmark',
+  showLog: 'fastOpus.showLog',
+  showLegacyReport: 'fastOpus.showLegacyReport',
+} as const;
+
+export const API_KEY_SECRET = 'fastOpus.anthropicApiKey';
+
+const RESTART_HINT = 'Quit VS Code completely and start it again from the Start menu or taskbar (not from an old terminal).';
+const NEW_SESSIONS_HINT = 'This applies to Claude agent sessions started from now on; a chat that is already open keeps its mode until you start a new chat or restart VS Code.';
+
+export interface CommandHost {
+  readonly context: vscode.ExtensionContext;
+  readonly log: Logger;
+  readonly channel: vscode.LogOutputChannel;
+  readonly provider: ProviderHandle;
+  readonly shim: ClaudeAgentShimManager;
+  /** Re-reads the shim status and updates the status bar. */
+  refreshShimStatus(): Promise<ShimStatus>;
+}
+
+export function registerCommands(host: CommandHost): vscode.Disposable[] {
+  const run = (id: string, fn: () => Promise<void>): vscode.Disposable =>
+    vscode.commands.registerCommand(id, async () => {
+      try {
+        await fn();
+      } catch (err) {
+        host.log.error(`Command ${id} failed`, err);
+        void vscode.window.showErrorMessage(`Fast Opus: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+      }
+    });
+  return [
+    run(COMMANDS.setApiKey, () => setApiKey(host)),
+    run(COMMANDS.clearApiKey, () => clearApiKey(host)),
+    run(COMMANDS.showStatus, () => showStatus(host)),
+    run(COMMANDS.claudeAgentEnable, () => enableClaudeAgent(host)),
+    run(COMMANDS.claudeAgentDisable, () => disableClaudeAgent(host)),
+    run(COMMANDS.claudeAgentRepair, () => repairClaudeAgent(host)),
+    run(COMMANDS.testFastMode, () => testFastMode(host)),
+    run(COMMANDS.benchmark, () => benchmark(host)),
+    run(COMMANDS.showLog, async () => host.channel.show()),
+    run(COMMANDS.showLegacyReport, () => showLegacyReport(host.log)),
+  ];
+}
+
+const claudeAgentFastModeSetting = (): boolean => readClaudeAgentFastMode(vscode.workspace.getConfiguration(CONFIG_SECTION));
+
+// --- Copilot provider -------------------------------------------------------------------------
+
+async function setApiKey(host: CommandHost): Promise<void> {
+  const value = await vscode.window.showInputBox({
+    title: 'Fast Opus: Anthropic API Key',
+    prompt: 'Stored in VS Code secret storage and used only for the Fast Opus models in Copilot Chat.',
+    placeHolder: 'sk-ant-...',
+    password: true,
+    ignoreFocusOut: true,
+    validateInput: (text) => {
+      const key = text.trim();
+      if (key === '') return 'Enter a key, or press Escape to cancel.';
+      if (/\s/.test(key)) return 'The key must not contain spaces.';
+      if (!key.startsWith('sk-ant-')) {
+        return { message: 'Anthropic API keys usually start with "sk-ant-". Press Enter to save it anyway.', severity: vscode.InputBoxValidationSeverity.Warning };
+      }
+      return undefined;
+    },
+  });
+  if (value === undefined || value.trim() === '' || /\s/.test(value.trim())) return;
+  await host.context.secrets.store(API_KEY_SECRET, value.trim());
+  host.provider.refresh('credentials');
+  host.log.info('Anthropic API key stored in secret storage.');
+  void vscode.window.showInformationMessage('Fast Opus: API key saved.');
+}
+
+async function clearApiKey(host: CommandHost): Promise<void> {
+  await host.context.secrets.delete(API_KEY_SECRET);
+  host.provider.refresh('credentials');
+  host.log.info('Stored Anthropic API key removed.');
+  void vscode.window.showInformationMessage(
+    'Fast Opus: stored API key removed. Requests now use ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN or an `ant` profile from the environment, if present.',
+  );
+}
+
+/**
+ * Before a billed request: with no stored key and no key in the environment, offer to set one first.
+ * An `ant` profile cannot be detected cheaply, so "Send Anyway" stays available. Returns false to stop.
+ */
+async function credentialsLookUsable(host: CommandHost): Promise<boolean> {
+  const stored = (await host.context.secrets.get(API_KEY_SECRET)) !== undefined;
+  if (stored || process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN) return true;
+  const choice = await vscode.window.showWarningMessage(
+    'No Anthropic API key found.',
+    {
+      modal: true,
+      detail:
+        'No key is stored in VS Code and neither ANTHROPIC_API_KEY nor ANTHROPIC_AUTH_TOKEN is set. Set a key first, or send anyway if you use an `ant auth login` profile.',
+    },
+    'Set API Key...',
+    'Send Anyway',
+  );
+  if (choice === 'Set API Key...') {
+    await vscode.commands.executeCommand(COMMANDS.setApiKey);
+    return (await host.context.secrets.get(API_KEY_SECRET)) !== undefined;
+  }
+  return choice === 'Send Anyway';
+}
+
+async function testFastMode(host: CommandHost): Promise<void> {
+  if (!(await credentialsLookUsable(host))) return;
+  const config = readProviderConfig(vscode.workspace.getConfiguration(CONFIG_SECTION));
+  const target = config.baseUrl || DEFAULT_BASE_URL;
+  const confirm = await vscode.window.showWarningMessage(
+    'Test fast mode?',
+    { modal: true, detail: `This sends one tiny billed request (at most 64 output tokens, fast-mode pricing) to ${target} and reports which speed the API served it at.` },
+    'Send Request',
+  );
+  if (confirm !== 'Send Request') return;
+  const result = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: 'Fast Opus: testing fast mode...', cancellable: true },
+    (_progress, token) => host.provider.testFastMode(token),
+  );
+  if (!result) return; // cancelled
+  const tps = result.ms > 0 ? ` (${((result.outputTokens * 1000) / result.ms).toFixed(1)} tokens/s including latency)` : '';
+  const summary = `${result.outputTokens} output tokens in ${result.ms} ms${tps}.`;
+  if (result.observedSpeed === 'fast') {
+    void vscode.window.showInformationMessage(
+      `Fast Opus: fast mode works. The API served the request at speed "fast", so Copilot requests use fast mode again. ${summary}`,
+    );
+  } else if (result.observedSpeed) {
+    void vscode.window.showWarningMessage(
+      `Fast Opus: the API served the request at speed "${result.observedSpeed}", not "fast". Your organization may not have fast mode access yet. ${summary}`,
+    );
+  } else {
+    void vscode.window.showWarningMessage(`Fast Opus: the API did not report which speed it used (no usage.speed). ${summary}`);
+  }
+}
+
+function formatRun(r: BenchmarkResult['fast']): string {
+  const tps = r.tokensPerSecond !== undefined ? `${r.tokensPerSecond.toFixed(1)} tokens/s` : 'tokens/s unknown';
+  return `${r.requestedSpeed} (served ${r.observedSpeed ?? 'unknown'}): ${tps}, ${r.outputTokens} output tokens, first token after ${r.timeToFirstTokenMs} ms`;
+}
+
+async function benchmark(host: CommandHost): Promise<void> {
+  if (!(await credentialsLookUsable(host))) return;
+  const config = readProviderConfig(vscode.workspace.getConfiguration(CONFIG_SECTION));
+  const target = config.baseUrl || DEFAULT_BASE_URL;
+  const confirm = await vscode.window.showWarningMessage(
+    'Benchmark fast vs standard speed?',
+    {
+      modal: true,
+      detail:
+        `This sends two billed requests to ${target}: the same ~600-word answer once at fast speed and once at standard speed ` +
+        '(about 2 x 800 output tokens, roughly $0.05 in total), and reports output tokens per second for each.',
+    },
+    'Run Benchmark',
+  );
+  if (confirm !== 'Run Benchmark') return;
+  const result = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: 'Fast Opus: benchmarking fast vs standard...', cancellable: true },
+    (_progress, token) => host.provider.benchmark(token),
+  );
+  if (!result) return; // cancelled
+  const lines = [formatRun(result.fast), formatRun(result.standard)];
+  if (result.speedup !== undefined) lines.push(`Fast mode generated ${result.speedup.toFixed(2)}x as many tokens per second (time to first token excluded).`);
+  if (result.fast.observedSpeed !== 'fast') lines.push('The fast request was not served at speed "fast", so this is not a fast-mode measurement.');
+  await vscode.window.showInformationMessage('Fast Opus benchmark', { modal: true, detail: lines.join('\n\n') });
+}
+
+// --- Claude agent shim ------------------------------------------------------------------------
+
+async function withShimProgress(title: string, fn: (progress: (msg: string) => void, signal: AbortSignal) => Promise<ShimStatus>): Promise<ShimStatus> {
+  return vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title, cancellable: true }, async (progress, token) => {
+    const controller = new AbortController();
+    const sub = token.onCancellationRequested(() => controller.abort());
+    try {
+      return await fn((message) => progress.report({ message }), controller.signal);
+    } finally {
+      sub.dispose();
+    }
+  });
+}
+
+async function showProblems(prefix: string, status: ShimStatus): Promise<void> {
+  if (status.problems.length === 0) return;
+  const text = status.problems.join('\n\n');
+  const choice = await vscode.window.showWarningMessage(prefix, { modal: true, detail: text }, 'Copy');
+  if (choice === 'Copy') await vscode.env.clipboard.writeText(text);
+}
+
+function enableDetail(): string {
+  const scope =
+    process.platform === 'win32'
+      ? `• It sets the user environment variable ${SDK_ROOT_ENV_VAR}, which applies to every VS Code window and installation (Stable, Insiders) for your Windows user.\n`
+      : `• It prepares the shim; you then set the environment variable ${SDK_ROOT_ENV_VAR} yourself (Fast Opus shows the exact step).\n`;
+  return (
+    `Fast Opus makes the built-in Claude agent load a thin wrapper around its own Claude Agent SDK that opts into Claude Code's fast mode. ` +
+    `Claude Code then sends speed "fast" for Opus 5.5 (fast-mode pricing, $8/$40 per MTok) and falls back to standard speed by itself when fast mode is rate-limited.\n\n` +
+    scope +
+    `• It takes effect only after you quit VS Code completely and start it again.\n` +
+    `• It applies to Claude agent sessions that use your own Anthropic API key. Sessions routed through GitHub Copilot are not changed.\n` +
+    `• Disabling or uninstalling the extension alone does not switch the shim off; use "Fast Opus: Disable Fast Mode for Claude Agent".\n\n` +
+    `You can turn it off any time with "Fast Opus: Disable Fast Mode for Claude Agent".`
+  );
+}
+
+async function enableClaudeAgent(host: CommandHost): Promise<void> {
+  const current = await host.refreshShimStatus();
+  if (current.state === 'foreign-override') {
+    await showProblems('Fast Opus cannot enable the Claude agent shim.', current);
+    return;
+  }
+  const confirm = await vscode.window.showInformationMessage('Enable fast mode for VS Code\'s Claude agent?', { modal: true, detail: enableDetail() }, 'Enable');
+  if (confirm !== 'Enable') return;
+
+  await withShimProgress('Fast Opus: setting up the Claude agent shim', (progress, signal) =>
+    host.shim.enable(progress, signal, { fastMode: claudeAgentFastModeSetting() }),
+  );
+  const status = await host.refreshShimStatus();
+  host.log.info(`Claude agent shim enabled: state=${status.state}`);
+
+  if (!status.platformSupported) {
+    await showProblems('The shim is ready. One manual step is left:', status);
+    return;
+  }
+  if (status.state === 'error' || status.problems.length > 0) {
+    await showProblems('The shim was set up, but there are problems:', status);
+    return;
+  }
+  if (status.state === 'active') {
+    void vscode.window.showInformationMessage('Fast Opus: the Claude agent shim is active.');
+    return;
+  }
+  await vscode.window.showInformationMessage('Fast Opus is set up for the Claude agent.', { modal: true, detail: RESTART_HINT });
+}
+
+async function disableClaudeAgent(host: CommandHost): Promise<void> {
+  const status = await host.shim.disable();
+  await host.refreshShimStatus();
+  host.log.info(`Claude agent shim disabled: state=${status.state}`);
+  const manual = status.problems.filter((p) => p.includes(SDK_ROOT_ENV_VAR));
+  if (manual.length > 0 && !status.platformSupported) {
+    await showProblems('Fast mode for the Claude agent is off for new sessions. One manual step is left:', status);
+    return;
+  }
+  const tail =
+    status.state === 'disabled-pending-restart'
+      ? ' The shim stays loaded (passing everything through) until you quit VS Code completely and start it again.'
+      : '';
+  void vscode.window.showInformationMessage(`Fast Opus: fast mode for the Claude agent is off for new sessions.${tail} ${NEW_SESSIONS_HINT}`);
+}
+
+async function repairClaudeAgent(host: CommandHost): Promise<void> {
+  const current = await host.refreshShimStatus();
+  if (current.state === 'foreign-override') {
+    await showProblems('Fast Opus cannot repair the Claude agent shim.', current);
+    return;
+  }
+  if (current.state === 'not-installed' || current.state === 'disabled-pending-restart') {
+    // Nothing would load a repaired shim; don't download or write anything.
+    const choice = await vscode.window.showInformationMessage(
+      'Fast mode for the Claude agent is not enabled, so there is nothing to repair.',
+      'Enable Fast Mode for Claude Agent...',
+    );
+    if (choice) await vscode.commands.executeCommand(COMMANDS.claudeAgentEnable);
+    return;
+  }
+  const fastMode = claudeAgentFastModeSetting();
+  const status = await withShimProgress('Fast Opus: repairing the Claude agent shim', (progress, signal) =>
+    host.shim.repair(progress, signal, { fastMode }),
+  );
+  // The regenerated config must follow the setting (e.g. stay paused).
+  await host.shim.setFastMode(fastMode);
+  await host.refreshShimStatus();
+  host.log.info(`Claude agent shim repaired: state=${status.state}, SDK source=${status.lastSdkSource ?? 'none'}`);
+  if (status.problems.length > 0) {
+    await showProblems('Repair finished with remaining problems:', status);
+    return;
+  }
+  const fetched = status.lastSdkSource === 'download' || status.lastSdkSource === 'vscode-cache';
+  const restart = fetched && status.state === 'active' ? ' A fresh SDK copy was put in place; the Claude agent uses it after VS Code restarts.' : '';
+  void vscode.window.showInformationMessage(`Fast Opus: the Claude agent shim was verified and regenerated.${restart}`);
+}
+
+// --- Status view ------------------------------------------------------------------------------
+
+interface StatusItem extends vscode.QuickPickItem {
+  action?: () => Thenable<unknown>;
+}
+
+async function showStatus(host: CommandHost): Promise<void> {
+  const shim = await host.refreshShimStatus();
+  const config = readProviderConfig(vscode.workspace.getConfiguration(CONFIG_SECTION));
+  const storedKey = (await host.context.secrets.get(API_KEY_SECRET)) !== undefined;
+  const envKey = !!process.env.ANTHROPIC_API_KEY || !!process.env.ANTHROPIC_AUTH_TOKEN;
+  const exec = (id: string) => () => vscode.commands.executeCommand(id);
+  const separator = (label: string): StatusItem => ({ label, kind: vscode.QuickPickItemKind.Separator });
+
+  const items: StatusItem[] = [separator('Copilot Chat (Claude Opus 5.5 Fast)')];
+  items.push({ label: '$(zap) Speed', description: describeSpeedState(host.provider.getSpeedState()) });
+  const last = describeLastRequest(host.provider.getLastRequestInfo());
+  if (last) items.push({ label: '$(history) Last request', description: last });
+  items.push({
+    label: '$(key) API key',
+    description: storedKey
+      ? 'Stored in VS Code secret storage'
+      : envKey
+        ? 'Not stored; using ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN from the environment'
+        : 'Not set',
+  });
+  items.push({ label: '$(globe) Endpoint', description: config.baseUrl || DEFAULT_BASE_URL });
+  items.push({ label: '$(key) Set Anthropic API Key...', action: exec(COMMANDS.setApiKey) });
+  if (storedKey) items.push({ label: '$(trash) Clear Stored API Key', action: exec(COMMANDS.clearApiKey) });
+  items.push({ label: '$(beaker) Test Fast Mode...', description: 'one tiny billed request', action: exec(COMMANDS.testFastMode) });
+  items.push({ label: '$(dashboard) Benchmark Fast vs Standard...', description: 'two billed requests, about $0.05', action: exec(COMMANDS.benchmark) });
+
+  items.push(separator('Claude agent (VS Code agent host)'));
+  items.push({ label: '$(hubot) State', description: describeShimState(shim) });
+  const activity = describeShimActivity(shim);
+  if (activity) items.push({ label: '$(pulse) Activity', description: activity.replace(/\n/g, ' ') });
+  if (shim.shimSdkVersion || shim.expectedSdkVersion) {
+    items.push({ label: '$(package) Claude Agent SDK', description: `shim ${shim.shimSdkVersion ?? '-'}, VS Code expects ${shim.expectedSdkVersion ?? '-'}` });
+  }
+  for (const problem of shim.problems) items.push({ label: '$(warning) Problem', detail: problem });
+  const installed = shim.state === 'active' || shim.state === 'pending-restart' || shim.state === 'error';
+  if ((shim.state === 'not-installed' || shim.state === 'disabled-pending-restart') && shim.sdkTarget) {
+    items.push({ label: '$(play) Enable Fast Mode for Claude Agent...', action: exec(COMMANDS.claudeAgentEnable) });
+  }
+  if (installed) {
+    const fastOn = claudeAgentFastModeSetting();
+    items.push({
+      label: fastOn ? '$(debug-pause) Pause Claude Agent Fast Mode' : '$(debug-start) Resume Claude Agent Fast Mode',
+      description: 'for new agent sessions, no restart',
+      action: () =>
+        vscode.workspace.getConfiguration(CONFIG_SECTION).update(SETTINGS.claudeAgentFastMode, !fastOn, vscode.ConfigurationTarget.Global),
+    });
+    items.push({ label: '$(tools) Repair Claude Agent Shim', action: exec(COMMANDS.claudeAgentRepair) });
+    items.push({ label: '$(circle-slash) Disable Fast Mode for Claude Agent', action: exec(COMMANDS.claudeAgentDisable) });
+  }
+
+  items.push(separator('More'));
+  items.push({ label: '$(output) Show Log', action: exec(COMMANDS.showLog) });
+  items.push({ label: '$(info) Show Legacy Setup Report', action: exec(COMMANDS.showLegacyReport) });
+  items.push({ label: '$(gear) Open Settings', action: () => vscode.commands.executeCommand('workbench.action.openSettings', '@ext:local.fast-opus') });
+
+  const picked = await vscode.window.showQuickPick(items, { title: 'Fast Opus', placeHolder: 'Status and actions', matchOnDescription: true });
+  if (!picked?.action) return;
+  try {
+    await picked.action();
+  } catch (err) {
+    host.log.error(`Status action failed: ${describeError(err)}`);
+  }
+}

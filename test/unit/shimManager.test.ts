@@ -1,0 +1,647 @@
+// ClaudeAgentShimManager with injected env var, process env, fake VS Code cache and fetch.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { promises as fsp, readFileSync, statSync } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { after, afterEach, beforeEach, describe, it } from 'node:test';
+import * as tar from 'tar';
+import { createMemoryLogger } from '../../src/log';
+import { ClaudeAgentShimManager, SDK_ROOT_ENV_VAR, ManualEnvVarSetupError, type UserEnvVar } from '../../src/shim';
+import { createManualUserEnvVar } from '../../src/shim/envVar';
+import { gcStore, isCompletedSdkDir, isHealthySdkDir, sdkBinaryFor, storeDirFor, storeRootFor } from '../../src/shim/sdkStore';
+import { installKeyFor, readInstalls, readShimConfig, shimConfigPath, shimEntryFor, shimLogPath, writeShimConfig } from '../../src/shim/shimFiles';
+
+const TARGET = 'win32-x64';
+const FAKE_SDK = 'export function query(p){return p} export function startup(p){return p}';
+
+interface Fixture {
+  tmp: string;
+  home: string;
+  appRoot: string;
+  userData: string;
+  envVar: UserEnvVar & { values: Map<string, string>; sets: number };
+  processEnv: NodeJS.ProcessEnv;
+  fetchCalls: string[];
+  fetchImpl: typeof fetch;
+  manager(overrides?: Partial<ConstructorParameters<typeof ClaudeAgentShimManager>[0]>): ClaudeAgentShimManager;
+}
+
+const tmps: string[] = [];
+after(async () => {
+  for (const t of tmps) await fsp.rm(t, { recursive: true, force: true });
+});
+
+function memoryEnvVar(): Fixture['envVar'] {
+  const values = new Map<string, string>();
+  const ev = {
+    values,
+    sets: 0,
+    automatic: true,
+    get: async (n: string) => values.get(n),
+    set: async (n: string, v: string) => {
+      ev.sets++;
+      values.set(n, v);
+    },
+    unset: async (n: string) => void values.delete(n),
+  };
+  return ev;
+}
+
+async function writeProduct(appRoot: string, version: string, sha: string): Promise<void> {
+  await fsp.mkdir(appRoot, { recursive: true });
+  await fsp.writeFile(
+    path.join(appRoot, 'product.json'),
+    JSON.stringify({ agentSdks: { claude: { version, urlTemplate: 'https://cdn.example/agent-sdk/claude/' + version + '/{sdkTarget}.tgz', integrityByTarget: { [TARGET]: sha } } } }),
+  );
+}
+
+/** A completed VS Code cache dir for `version` with marker sha `sha`. */
+async function writeVsCodeCache(userData: string, version: string, sha: string): Promise<string> {
+  const dir = path.join(userData, 'agent-host', 'sdk-cache', 'claude', version, TARGET);
+  const pkg = path.join(dir, 'node_modules', '@anthropic-ai', 'claude-agent-sdk');
+  await fsp.mkdir(pkg, { recursive: true });
+  await fsp.writeFile(path.join(pkg, 'sdk.mjs'), FAKE_SDK);
+  const bin = path.join(dir, 'node_modules', '@anthropic-ai', `claude-agent-sdk-${TARGET}`);
+  await fsp.mkdir(bin, { recursive: true });
+  await fsp.writeFile(path.join(bin, 'claude.exe'), 'not really a binary');
+  await fsp.writeFile(path.join(dir, '.complete'), `v1:${sha}\n`);
+  return dir;
+}
+
+/** A real .tgz with node_modules/ at its root (VS Code's layout); returns bytes + sha. */
+async function buildTgz(tmp: string, marker: string, withBinary = true): Promise<{ bytes: Buffer; sha: string }> {
+  const src = await fsp.mkdtemp(path.join(tmp, 'tgzsrc-'));
+  const pkg = path.join(src, 'node_modules', '@anthropic-ai', 'claude-agent-sdk');
+  await fsp.mkdir(pkg, { recursive: true });
+  await fsp.writeFile(path.join(pkg, 'sdk.mjs'), `${FAKE_SDK} // ${marker}`);
+  if (withBinary) {
+    const bin = path.join(src, 'node_modules', '@anthropic-ai', `claude-agent-sdk-${TARGET}`);
+    await fsp.mkdir(bin, { recursive: true });
+    await fsp.writeFile(path.join(bin, 'claude.exe'), 'not really a binary');
+  }
+  const file = path.join(tmp, `${marker}.tgz`);
+  await tar.c({ gzip: true, file, cwd: src }, ['node_modules']);
+  const bytes = readFileSync(file);
+  return { bytes, sha: createHash('sha256').update(bytes).digest('hex') };
+}
+
+async function makeFixture(): Promise<Fixture> {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-mgr-'));
+  tmps.push(tmp);
+  const fetchCalls: string[] = [];
+  const f: Fixture = {
+    tmp,
+    home: path.join(tmp, 'home'),
+    appRoot: path.join(tmp, 'app'),
+    userData: path.join(tmp, 'userdata'),
+    envVar: memoryEnvVar(),
+    processEnv: {},
+    fetchCalls,
+    fetchImpl: async (input) => {
+      fetchCalls.push(String(input));
+      return new Response('nope', { status: 404 });
+    },
+    manager: (overrides = {}) =>
+      new ClaudeAgentShimManager({
+        log: createMemoryLogger(),
+        appRoot: f.appRoot,
+        userDataPath: f.userData,
+        home: f.home,
+        envVar: f.envVar,
+        processEnv: f.processEnv,
+        fetchImpl: f.fetchImpl,
+        extensionVersion: '0.1.0',
+        sdkTarget: TARGET,
+        ...overrides,
+      }),
+  };
+  return f;
+}
+
+const SHA_A = 'a'.repeat(64);
+const SHA_B = 'b'.repeat(64);
+
+describe('ClaudeAgentShimManager state machine', () => {
+  let f: Fixture;
+  beforeEach(async () => {
+    f = await makeFixture();
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+  });
+
+  it('not-installed -> enable -> pending-restart -> active -> disable -> disabled-pending-restart', async () => {
+    const m = f.manager();
+    let s = await m.status();
+    assert.equal(s.state, 'not-installed');
+    assert.equal(s.platformSupported, true);
+    assert.equal(s.fastMode, false);
+    assert.equal(s.expectedSdkVersion, '1.0.0');
+    assert.equal(s.sdkTarget, TARGET);
+    assert.equal(s.shimRoot, path.join(f.home, 'claude-sdk-shim'));
+
+    s = await m.enable();
+    assert.equal(s.state, 'pending-restart');
+    assert.equal(s.fastMode, true);
+    assert.equal(s.shimSdkVersion, '1.0.0');
+    assert.deepEqual(s.problems, []);
+    assert.equal(f.envVar.values.get(SDK_ROOT_ENV_VAR), m.shimRoot);
+
+    // Simulate the restarted VS Code process.
+    f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot.toUpperCase(); // Windows paths compare case-insensitively
+    const active = f.manager();
+    if (process.platform !== 'win32') f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot;
+    s = await active.status();
+    assert.equal(s.state, 'active');
+
+    s = await active.disable();
+    assert.equal(s.state, 'disabled-pending-restart');
+    assert.equal(s.fastMode, false);
+    assert.equal(f.envVar.values.has(SDK_ROOT_ENV_VAR), false);
+    assert.ok(await fsp.stat(shimEntryFor(m.shimRoot)), 'shim files are kept');
+
+    delete f.processEnv[SDK_ROOT_ENV_VAR];
+    assert.equal((await f.manager().status()).state, 'not-installed');
+  });
+
+  it('enable twice does not set the env var again and re-enables fastMode', async () => {
+    const m = f.manager();
+    await m.enable();
+    await m.setFastMode(false);
+    const s = await m.enable();
+    assert.equal(f.envVar.sets, 1);
+    assert.equal(s.fastMode, true);
+  });
+
+  it('refuses to touch a foreign override (user scope or process)', async () => {
+    f.envVar.values.set(SDK_ROOT_ENV_VAR, path.join(f.tmp, 'dev-sdk'));
+    const m = f.manager();
+    const s = await m.status();
+    assert.equal(s.state, 'foreign-override');
+    assert.ok(s.problems.some((p) => p.includes('dev-sdk')));
+    await assert.rejects(m.enable(), /developer override/);
+    assert.equal(f.envVar.values.get(SDK_ROOT_ENV_VAR), path.join(f.tmp, 'dev-sdk'));
+    await m.disable();
+    assert.equal(f.envVar.values.get(SDK_ROOT_ENV_VAR), path.join(f.tmp, 'dev-sdk'), 'disable leaves it alone');
+
+    f.envVar.values.clear();
+    f.processEnv[SDK_ROOT_ENV_VAR] = path.join(f.tmp, 'other');
+    assert.equal((await f.manager().status()).state, 'foreign-override');
+    await assert.rejects(f.manager().enable(), /developer override/);
+  });
+
+  it('reports error when installed but shim files are missing, and repair fixes it', async () => {
+    const m = f.manager();
+    await m.enable();
+    await fsp.rm(shimEntryFor(m.shimRoot));
+    let s = await m.status();
+    assert.equal(s.state, 'error');
+    assert.ok(s.problems.some((p) => /Repair/.test(p)));
+    s = await m.repair();
+    assert.equal(s.state, 'pending-restart');
+    assert.equal(s.fastMode, true);
+  });
+
+  it('reports error when the env var cannot be read', async () => {
+    const m = f.manager({ envVar: { get: async () => { throw new Error('boom'); }, set: async () => undefined, unset: async () => undefined } });
+    const s = await m.status();
+    assert.equal(s.state, 'error');
+    assert.ok(s.problems.some((p) => p.includes('boom')));
+  });
+
+  it('setFastMode toggles the live config and is a no-op without a shim', async () => {
+    const m = f.manager();
+    await m.setFastMode(true);
+    assert.equal(await readShimConfig(m.shimRoot), undefined);
+    await m.enable();
+    await m.setFastMode(false);
+    assert.equal((await readShimConfig(m.shimRoot))?.fastMode, false);
+    assert.equal((await m.status()).fastMode, false);
+    await m.setFastMode(true);
+    assert.equal((await readShimConfig(m.shimRoot))?.fastMode, true);
+  });
+
+  it('parses lastActivity from shim.log and agentHostConfirmed from agenthost.log', async () => {
+    const m = f.manager({ logsDir: path.join(f.tmp, 'logs', '20261215T000000', 'window1', 'exthost', 'local.fast-opus') });
+    await m.enable();
+    let s = await m.status();
+    assert.equal(s.lastActivity, undefined);
+    assert.equal(s.agentHostConfirmed, undefined, 'no agenthost.log yet');
+
+    const sessionLogs = path.join(f.tmp, 'logs', '20261215T000000');
+    await fsp.mkdir(sessionLogs, { recursive: true });
+    await fsp.writeFile(path.join(sessionLogs, 'agenthost.log'), '[info] something else\n');
+    s = await m.status();
+    assert.equal(s.agentHostConfirmed, false);
+
+    await fsp.appendFile(shimLogPath(m.shimRoot), 'garbage\n' + JSON.stringify({ at: new Date(Date.now() + 1000).toISOString(), fn: 'startup', fastMode: true, model: 'claude-opus-5-5' }) + '\n');
+    s = await m.status();
+    assert.deepEqual({ fn: s.lastActivity?.fn, model: s.lastActivity?.model, fastMode: s.lastActivity?.fastMode }, { fn: 'startup', model: 'claude-opus-5-5', fastMode: true });
+    assert.equal(s.agentHostConfirmed, true);
+
+    await fsp.writeFile(shimLogPath(m.shimRoot), '');
+    await fsp.writeFile(path.join(sessionLogs, 'agenthost.log'), `[info] [AgentSdkDownloader] claude: using dev override at ${m.shimRoot}\n`);
+    assert.equal((await m.status()).agentHostConfirmed, true);
+  });
+
+  it('non-automatic env var: enable returns manual instructions as a problem', async () => {
+    const manual: UserEnvVar = {
+      automatic: false,
+      get: async () => undefined,
+      set: async () => { throw new ManualEnvVarSetupError('Run: launchctl setenv X Y'); },
+      unset: async () => { throw new ManualEnvVarSetupError('Run: launchctl unsetenv X'); },
+    };
+    const m = f.manager({ envVar: manual });
+    const s = await m.enable();
+    assert.equal(s.platformSupported, false);
+    assert.equal(s.state, 'not-installed');
+    assert.ok(s.problems.includes('Run: launchctl setenv X Y'));
+  });
+
+  it('unsupported platform target', async () => {
+    const m = f.manager({ sdkTarget: null });
+    const s = await m.status();
+    assert.equal(s.platformSupported, false);
+    assert.ok(s.problems.some((p) => /no build for this platform/.test(p)));
+    await assert.rejects(m.enable(), /no build for this platform/);
+  });
+});
+
+describe('SDK store population', () => {
+  let f: Fixture;
+  beforeEach(async () => {
+    f = await makeFixture();
+  });
+
+  it('hard-links from VS Code cache when the marker matches product.json', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    const cache = await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const before = readFileSync(path.join(cache, '.complete'), 'utf8');
+    await f.manager().enable();
+    const store = storeDirFor(f.home, '1.0.0', TARGET);
+    assert.equal(await isCompletedSdkDir(store, SHA_A), true);
+    assert.equal(readFileSync(path.join(store, '.complete'), 'utf8'), `v1:${SHA_A}\n`);
+    const linked = path.join(store, 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'sdk.mjs');
+    assert.equal(statSync(linked).nlink, 2, 'hard link');
+    assert.deepEqual(f.fetchCalls, []);
+    assert.equal(readFileSync(path.join(cache, '.complete'), 'utf8'), before, 'VS Code cache untouched');
+    const config = await readShimConfig(f.manager().shimRoot);
+    assert.equal(config?.sdkPath, store);
+    const shimSource = readFileSync(shimEntryFor(f.manager().shimRoot), 'utf8');
+    assert.ok(shimSource.includes('sdk-store'), 'shim imports from our store, not VS Code cache');
+    assert.ok(!shimSource.includes('sdk-cache'));
+  });
+
+  it('does not trust a VS Code cache whose marker mismatches; downloads instead', async () => {
+    const { bytes, sha } = await buildTgz(f.tmp, 'downloaded');
+    await writeProduct(f.appRoot, '1.0.0', sha);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_B); // stale/different marker
+    f.fetchImpl = async (input) => {
+      f.fetchCalls.push(String(input));
+      return new Response(bytes, { status: 200, headers: { 'content-length': String(bytes.length) } });
+    };
+    const progress: string[] = [];
+    const s = await f.manager().enable((m) => progress.push(m));
+    assert.equal(s.state, 'pending-restart');
+    assert.deepEqual(f.fetchCalls, [`https://cdn.example/agent-sdk/claude/1.0.0/${TARGET}.tgz`]);
+    const store = storeDirFor(f.home, '1.0.0', TARGET);
+    assert.equal(await isCompletedSdkDir(store, sha), true);
+    const sdk = readFileSync(path.join(store, 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'sdk.mjs'), 'utf8');
+    assert.ok(sdk.includes('downloaded'));
+    await assert.rejects(fsp.stat(path.join(store, 'sdk.tgz')), 'archive removed after extraction');
+    assert.ok(progress.some((p) => /Downloading/.test(p)));
+  });
+
+  it('rejects a download whose sha256 does not match and leaves no store dir', async () => {
+    const { bytes } = await buildTgz(f.tmp, 'tampered');
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    f.fetchImpl = async () => new Response(bytes, { status: 200 });
+    await assert.rejects(f.manager().enable(), /SHA-256 does not match/);
+    const root = storeRootFor(f.home);
+    const left = await fsp.readdir(path.join(root, '1.0.0')).catch(() => [] as string[]);
+    assert.deepEqual(left, []);
+    assert.equal(f.envVar.values.has(SDK_ROOT_ENV_VAR), false, 'env var not set on failure');
+  });
+
+  it('reports HTTP errors and honors abort', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await assert.rejects(f.manager().enable(), /HTTP 404/);
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(f.manager().enable(undefined, ac.signal));
+  });
+
+  it('rejects invalid integrity data', async () => {
+    await writeProduct(f.appRoot, '1.0.0', 'ABC');
+    await assert.rejects(f.manager().enable(), /integrity/);
+  });
+
+  it('ensureUpToDate fetches a new expected version, keeps the previous one, GCs older ones', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const m = f.manager();
+    await m.enable();
+    // An old leftover version in the store.
+    const old = storeDirFor(f.home, '0.9.0', TARGET);
+    await fsp.mkdir(old, { recursive: true });
+    const past = new Date(Date.now() - 86_400_000);
+    await fsp.utimes(path.dirname(old), past, past);
+
+    // VS Code updated: product.json now expects 2.0.0.
+    await writeProduct(f.appRoot, '2.0.0', SHA_B);
+    await writeVsCodeCache(f.userData, '2.0.0', SHA_B);
+    const s = await m.ensureUpToDate();
+    assert.equal(s.shimSdkVersion, '2.0.0');
+    assert.equal(s.expectedSdkVersion, '2.0.0');
+    assert.deepEqual(s.problems, []);
+    const versions = (await fsp.readdir(storeRootFor(f.home))).sort();
+    assert.deepEqual(versions, ['1.0.0', '2.0.0']);
+    assert.ok(readFileSync(shimEntryFor(m.shimRoot), 'utf8').includes(path.join('2.0.0', TARGET).split(path.sep).join('/')));
+  });
+
+  it('ensureUpToDate does nothing when not installed', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const s = await f.manager().ensureUpToDate();
+    assert.equal(s.state, 'not-installed');
+    await assert.rejects(fsp.stat(storeRootFor(f.home)));
+  });
+
+  it('status flags a version mismatch while installed', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const m = f.manager();
+    await m.enable();
+    await writeProduct(f.appRoot, '2.0.0', SHA_B);
+    const s = await m.status();
+    assert.equal(s.state, 'pending-restart');
+    assert.ok(s.problems.some((p) => p.includes('expects Claude Agent SDK 2.0.0')));
+  });
+
+  it('repair re-populates a store whose marker was damaged', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const m = f.manager();
+    await m.enable();
+    const store = storeDirFor(f.home, '1.0.0', TARGET);
+    await fsp.writeFile(path.join(store, '.complete'), 'v1:junk\n');
+    assert.ok((await m.status()).problems.some((p) => /verification/.test(p)));
+    const s = await m.repair();
+    assert.deepEqual(s.problems, []);
+    assert.equal(await isCompletedSdkDir(store, SHA_A), true);
+  });
+});
+
+describe('gcStore', () => {
+  let tmp = '';
+  beforeEach(async () => {
+    tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-gc-'));
+  });
+  afterEach(async () => {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  });
+
+  it('keeps required versions plus the newest others up to the cap, removes temp leftovers', async () => {
+    const root = storeRootFor(tmp);
+    const mk = async (v: string, ageMs: number): Promise<void> => {
+      await fsp.mkdir(path.join(root, v, TARGET), { recursive: true });
+      const t = new Date(Date.now() - ageMs);
+      await fsp.utimes(path.join(root, v), t, t);
+    };
+    await mk('1', 4000_000);
+    await mk('2', 3000_000);
+    await mk('3', 1000_000);
+    await mk('4', 0);
+    const oldTmp = path.join(root, '4', `${TARGET}.tmp.1.old`);
+    await fsp.mkdir(oldTmp, { recursive: true });
+    const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000);
+    await fsp.utimes(oldTmp, twoDaysAgo, twoDaysAgo);
+    // Another process may still be populating a fresh temp dir: it must survive.
+    await fsp.mkdir(path.join(root, '4', `${TARGET}.tmp.2.fresh`), { recursive: true });
+    await fsp.mkdir(path.join(root, '4', `${TARGET}.deleting.xyz`), { recursive: true });
+    const removed = await gcStore(tmp, new Set(['4']), createMemoryLogger());
+    assert.deepEqual(removed.sort(), ['1', '2']);
+    assert.deepEqual((await fsp.readdir(root)).sort(), ['3', '4']);
+    assert.deepEqual((await fsp.readdir(path.join(root, '4'))).sort(), [TARGET, `${TARGET}.tmp.2.fresh`]);
+  });
+
+  it('tolerates a missing store', async () => {
+    assert.deepEqual(await gcStore(path.join(tmp, 'nope'), new Set(), createMemoryLogger()), []);
+  });
+});
+
+describe('store races, install registry and fast mode during long operations', () => {
+  let f: Fixture;
+  beforeEach(async () => {
+    f = await makeFixture();
+  });
+
+  /** A fetch that serves the archive after `gate` resolves, counting calls. */
+  function slowFetch(bytes: Buffer, gate: Promise<void>): { fetchImpl: typeof fetch; calls: () => number } {
+    let calls = 0;
+    return {
+      calls: () => calls,
+      fetchImpl: async (_input, init) => {
+        calls++;
+        // Like real fetch: an abort rejects while waiting.
+        await new Promise<void>((resolve, reject) => {
+          const signal = init?.signal;
+          if (signal?.aborted) return reject(signal.reason);
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          void gate.then(resolve);
+        });
+        return new Response(bytes, { status: 200 });
+      },
+    };
+  }
+
+  it('two windows populating the same store concurrently download once and end with a healthy copy', async () => {
+    const { bytes, sha } = await buildTgz(f.tmp, 'race');
+    await writeProduct(f.appRoot, '1.0.0', sha);
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const net = slowFetch(bytes, gate);
+    const a = f.manager({ fetchImpl: net.fetchImpl });
+    const b = f.manager({ fetchImpl: net.fetchImpl });
+    const pa = a.enable();
+    const pb = b.ensureUpToDate().then(() => b.repair());
+    setTimeout(open, 50);
+    const [sa, sb] = await Promise.all([pa, pb]);
+    assert.equal(net.calls(), 1, 'the second window found the finished copy under the lock');
+    assert.deepEqual(sa.problems, []);
+    assert.deepEqual(sb.problems, []);
+    const store = storeDirFor(f.home, '1.0.0', TARGET);
+    assert.equal(await isHealthySdkDir(store, sha, TARGET), true);
+    const left = await fsp.readdir(path.dirname(store));
+    assert.deepEqual(left, [TARGET], 'no temp or aside dirs left');
+    assert.equal(await fsp.stat(path.join(f.home, 'store.lock')).catch(() => undefined), undefined, 'lock released');
+  });
+
+  it('a stale lock from a dead process is broken; a live one is waited for (abortably)', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const lock = path.join(f.home, 'store.lock');
+    await fsp.mkdir(lock, { recursive: true });
+    await fsp.writeFile(path.join(lock, 'owner.json'), JSON.stringify({ pid: 2 ** 30, hostname: os.hostname(), at: Date.now(), token: 'dead' }));
+    assert.equal((await f.manager().enable()).state, 'pending-restart');
+
+    await fsp.mkdir(lock, { recursive: true });
+    await fsp.writeFile(path.join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, hostname: os.hostname(), at: Date.now(), token: 'alive' }));
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 300);
+    await assert.rejects(f.manager().repair(undefined, ac.signal));
+    assert.ok(await fsp.stat(lock), 'a live lock is left alone');
+    await fsp.rm(lock, { recursive: true, force: true });
+  });
+
+  it('a store copy missing its claude binary is unhealthy, reported, and replaced by repair', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const m = f.manager();
+    await m.enable();
+    const store = storeDirFor(f.home, '1.0.0', TARGET);
+    await fsp.rm(sdkBinaryFor(store, TARGET));
+    assert.equal(await isHealthySdkDir(store, SHA_A, TARGET), false);
+    assert.ok((await m.status()).problems.some((p) => /claude binary/.test(p)));
+    const s = await m.repair();
+    assert.deepEqual(s.problems, []);
+    assert.equal(s.lastSdkSource, 'vscode-cache');
+    assert.equal(await isHealthySdkDir(store, SHA_A, TARGET), true);
+    assert.deepEqual(await fsp.readdir(path.dirname(store)), [TARGET]);
+  });
+
+  it('a download without the native binary is rejected before it is marked complete', async () => {
+    const { bytes, sha } = await buildTgz(f.tmp, 'nobinary', false);
+    await writeProduct(f.appRoot, '1.0.0', sha);
+    f.fetchImpl = async () => new Response(bytes, { status: 200 });
+    await assert.rejects(f.manager().enable(), /incomplete/);
+    assert.deepEqual(await fsp.readdir(path.join(storeRootFor(f.home), '1.0.0')).catch(() => []), []);
+  });
+
+  it('two VS Code installations share the shim: both are registered and GC keeps both versions', async () => {
+    const appB = path.join(f.tmp, 'appB');
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeProduct(appB, '2.0.0', SHA_B);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '2.0.0', SHA_B);
+    const stable = f.manager({ execPath: 'C:/Program Files/Microsoft VS Code/Code.exe' });
+    const insiders = f.manager({ execPath: 'C:/Program Files/Microsoft VS Code Insiders/Code - Insiders.exe', appRoot: appB });
+    await stable.enable();
+    f.processEnv[SDK_ROOT_ENV_VAR] = stable.shimRoot;
+    await insiders.ensureUpToDate();
+    let installs = await readInstalls(stable.shimRoot);
+    const keyA = installKeyFor('C:/Program Files/Microsoft VS Code/Code.exe');
+    const keyB = installKeyFor('C:/Program Files/Microsoft VS Code Insiders/Code - Insiders.exe');
+    assert.deepEqual(Object.keys(installs).sort(), [keyA, keyB].sort());
+    assert.equal(installs[keyA].sdkVersion, '1.0.0');
+    assert.equal(installs[keyB].sdkVersion, '2.0.0');
+    assert.equal((await stable.status()).shimSdkVersion, '1.0.0', "each installation reports its own SDK");
+    assert.equal((await insiders.status()).shimSdkVersion, '2.0.0');
+
+    // Stable updates to 3.0.0: Insiders' 2.0.0 (its agent host may be running) must survive the GC.
+    await writeProduct(f.appRoot, '3.0.0', SHA_A.replace(/a/g, 'c'));
+    await writeVsCodeCache(f.userData, '3.0.0', SHA_A.replace(/a/g, 'c'));
+    await stable.ensureUpToDate();
+    assert.deepEqual((await fsp.readdir(storeRootFor(f.home))).sort(), ['1.0.0', '2.0.0', '3.0.0']);
+    installs = await readInstalls(stable.shimRoot);
+    assert.equal(installs[keyA].sdkVersion, '3.0.0');
+    assert.equal(installs[keyB].sdkVersion, '2.0.0');
+  });
+
+  it('ensureUpToDate regenerates a shim written by another Fast Opus version (e.g. after an upgrade)', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    await f.manager().enable();
+    f.processEnv[SDK_ROOT_ENV_VAR] = f.manager().shimRoot;
+    const before = readFileSync(shimEntryFor(f.manager().shimRoot), 'utf8');
+    assert.match(before, /fast-opus@0\.1\.0/);
+    await f.manager({ extensionVersion: '0.2.0' }).ensureUpToDate();
+    assert.match(readFileSync(shimEntryFor(f.manager().shimRoot), 'utf8'), /fast-opus@0\.2\.0/);
+    assert.equal((await readShimConfig(f.manager().shimRoot))?.generatedBy, 'fast-opus@0.2.0');
+  });
+
+  it('setFastMode during a long download is applied at once and survives the regenerated config', async () => {
+    const { bytes, sha } = await buildTgz(f.tmp, 'slow');
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const m = f.manager();
+    await m.enable();
+    f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot;
+    // VS Code moved to 2.0.0, which must be downloaded.
+    await writeProduct(f.appRoot, '2.0.0', sha);
+    let open!: () => void;
+    const net = slowFetch(bytes, new Promise<void>((r) => (open = r)));
+    const updating = f.manager({ fetchImpl: net.fetchImpl });
+    const update = updating.ensureUpToDate(undefined, undefined, { fastMode: true });
+    await new Promise((r) => setTimeout(r, 50));
+    const t0 = Date.now();
+    await updating.setFastMode(false);
+    assert.ok(Date.now() - t0 < 1000, 'not queued behind the download');
+    assert.equal((await readShimConfig(m.shimRoot))?.fastMode, false);
+    open();
+    const s = await update;
+    assert.equal(s.shimSdkVersion, '2.0.0');
+    assert.equal((await readShimConfig(m.shimRoot))?.fastMode, false, 'the regenerated config keeps the toggle');
+  });
+
+  it('disable during a download turns fast mode off at once and aborts the setup', async () => {
+    const { bytes, sha } = await buildTgz(f.tmp, 'abort');
+    await writeProduct(f.appRoot, '1.0.0', sha);
+    const net = slowFetch(bytes, new Promise<void>(() => undefined));
+    const m = f.manager({ fetchImpl: net.fetchImpl });
+    const enabling = m.enable();
+    await new Promise((r) => setTimeout(r, 50));
+    const s = await m.disable();
+    await assert.rejects(enabling);
+    assert.equal(s.state, 'not-installed');
+    assert.equal(f.envVar.values.has(SDK_ROOT_ENV_VAR), false);
+  });
+
+  it('enable keeps the SDK version the shim used before, even when other leftovers are newer', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const m = f.manager();
+    await m.enable();
+    await fsp.mkdir(storeDirFor(f.home, '9.9.9', TARGET), { recursive: true }); // newer mtime than 1.0.0
+    await writeProduct(f.appRoot, '2.0.0', SHA_B);
+    await writeVsCodeCache(f.userData, '2.0.0', SHA_B);
+    await m.enable();
+    const versions = (await fsp.readdir(storeRootFor(f.home))).sort();
+    assert.ok(versions.includes('1.0.0'), versions.join(','));
+    assert.ok(versions.includes('2.0.0'));
+  });
+
+  it('a lost config is regenerated with the setting (or off), never silently with fast mode on', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    await f.manager().enable();
+    f.processEnv[SDK_ROOT_ENV_VAR] = f.manager().shimRoot;
+    const root = f.manager().shimRoot;
+    await fsp.rm(shimConfigPath(root));
+    assert.equal((await f.manager().status()).state, 'error');
+    let s = await f.manager().repair(undefined, undefined, { fastMode: false });
+    assert.equal(s.state, 'active');
+    assert.equal(s.fastMode, false);
+    await fsp.rm(shimConfigPath(root));
+    s = await f.manager().ensureUpToDate();
+    assert.equal(s.state, 'active', 'startup upkeep heals the error state');
+    assert.equal(s.fastMode, false, 'no setting passed and no readable config: off');
+    await writeShimConfig(root, { ...(await readShimConfig(root))!, fastMode: true });
+    s = await f.manager().repair();
+    assert.equal(s.fastMode, true, 'a readable config keeps its value');
+  });
+
+  it('macOS/Linux: a process that has the variable is active even when the persistent value is invisible', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const manual = createManualUserEnvVar('darwin', f.tmp, {}, async () => ({ stdout: '', stderr: '' }));
+    const m = f.manager({ envVar: manual });
+    await m.enable();
+    f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot;
+    let s = await m.status();
+    assert.equal(s.state, 'active');
+    s = await m.disable();
+    assert.equal(s.fastMode, false);
+    assert.ok(s.problems.some((p) => p.includes('launchctl unsetenv')), 'the manual removal step is shown');
+  });
+});

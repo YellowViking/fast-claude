@@ -1,0 +1,369 @@
+# Fast Opus architecture
+
+This document is for contributors. It explains how Fast Opus works, which facts about VS Code and Claude Code it relies on, and how the code and tests are organized. For installation and usage, see the [README](../README.md).
+
+Fast Opus is a VS Code extension (VS Code 1.150+) that makes **Claude Opus 5.5 fast mode** (`speed: "fast"`) available in two places:
+
+| Surface | Mechanism |
+| --- | --- |
+| **GitHub Copilot Chat** (and any `vscode.lm` caller) | A Language Model Chat Provider (vendor `fast-opus`) that calls the Anthropic Messages API directly with `speed: "fast"`. |
+| **VS Code's built-in Claude agent** (the agent host, which runs `@anthropic-ai/claude-agent-sdk`) | An **SDK shim**. VS Code loads the Claude Agent SDK from `$VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs` when that environment variable is set. The shim re-exports the real SDK and adds the documented flag-settings opt-in `settings.fastMode = true` to the `query()`, `startup()` and `prewarm()` options. Claude Code then decides per model whether to send `speed`, and handles fast-mode 429 cooldown and fallback itself. |
+
+The two halves share nothing at runtime except the logger and the settings they read.
+
+## Why a provider and a shim, not a proxy
+
+Earlier proxy-based approaches put a local HTTP proxy between the client and the API (via `ANTHROPIC_BASE_URL`), or injected `speed` into every Claude Code request (via `CLAUDE_CODE_EXTRA_BODY`). Both have structural problems:
+
+- **Wrong requests get `speed`.** A blanket injection also hits models without fast mode (Sonnet, Haiku, small-fast background calls). Those requests fail, or have to be remapped to Opus at a higher price.
+- **Fallback is duplicated or lost.** The proxy has to guess at fast-mode 429s and cooldowns, which Claude Code already handles when it knows fast mode is on.
+- **A process sits in the request path.** If the proxy is down, every session that points at it breaks. The proxy also sees every credential and every prompt.
+- **Global side effects.** Rewriting `ANTHROPIC_BASE_URL` in a shared extension host, or in `~/.claude/settings.json`, reroutes other extensions and every Claude Code session.
+
+Fast Opus avoids all of this:
+
+- **Copilot.** The provider is an ordinary `vscode.lm` provider that owns its requests end to end. It sets `speed` only for its own fast model and implements its own fallback policy. It always passes the base URL explicitly, so an inherited `ANTHROPIC_BASE_URL` cannot capture its traffic.
+- **Claude agent.** The shim does not touch traffic at all. It only flips Claude Code's official fast-mode opt-in. Claude Code then applies its own per-model capability check, cooldown and fallback. Nothing runs in the request path, and Copilot-routed sessions are passed through unchanged.
+
+`src/legacy.ts` detects leftovers of such setups (read-only) and reports how to remove them.
+
+## Part A: Copilot language model provider (`src/provider/`)
+
+Everything except `vscodeProvider.ts` is VS Code-free (conversion, request building, stream translation, fallback state machine), so it runs under plain Node in unit tests. VS Code part classes reach the core through a small `PartFactory` interface.
+
+### Models
+
+- **Fast model**
+  - id `claude-opus-5-5-fast`, name `Claude Opus 5.5 (Fast)`, family and version `claude-opus-5-5`.
+  - The id starts with `claude-opus-5`, so Copilot picks its Opus 5 prompt and Anthropic resolver.
+  - `capabilities: { toolCalling: true, imageInput: true }`. `detail` and `tooltip` mention fast mode and the $8/$40 per MTok price.
+  - `maxInputTokens` and `maxOutputTokens` come from settings.
+- **Standard model** (only with `fastOpus.copilot.showStandardModel`): id `claude-opus-5-5-standard`, name `Claude Opus 5.5 (Standard)`, same family. It never sends `speed`.
+- Both send `model: "claude-opus-5-5"` to the API.
+- **Runtime-only fields.** VS Code 1.150's extension host copies `configurationSchema` without an API proposal check. Fast Opus adds a `reasoningEffort` enum (`low`..`max`, default from settings), so the picker shows a *configure model* submenu. `reasoningEffort` is VS Code 1.150's standard key: the agent host's BYOK bridge reads `configurationSchema.properties.reasoningEffort` to offer effort levels and forwards a session's choice as `modelConfiguration.reasoningEffort`, and managed defaults only know that key. These fields are declared optional in `src/vscode-runtime.d.ts`. `enabledApiProposals` is never used, because stable VS Code empties it for marketplace extensions.
+- **Never set** `capabilities.editTools`, `apiType` or `adaptiveThinking`. In 1.150 each of them requires a proposal and throws, which blanks the vendor's whole model list.
+- The models are always listed, even with no credentials. A missing key fails at request time with `Run "Fast Opus: Set Anthropic API Key"`.
+
+### Credentials and client (`client.ts`)
+
+- `new Anthropic({ apiKey: stored ?? undefined, baseURL, maxRetries: 2, timeout: 10 min })`. The client is cached while the key and base URL stay the same.
+- With no stored key (VS Code secret storage), the SDK resolves `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or the `ant` profile.
+- `baseURL` is always passed explicitly (`fastOpus.baseUrl`, else `https://api.anthropic.com`). `config.ts` accepts only an absolute http(s) URL without user info, query or fragment, and otherwise falls back to the public API and reports the problem.
+- `@anthropic-ai/sdk` 1.18 sends `anthropic-version: 2026-10-21`. That version has no `temperature`/`top_p`/`top_k`. Nothing from Copilot's `modelOptions` is spread into the request body. Only `effort`/`reasoningEffort` are read; `_`-prefixed Copilot-internal keys are skipped and anything else is logged as ignored.
+
+### Request (`request.ts`, `convert.ts`)
+
+- **Endpoint.** With `fastOpus.refusalFallback` on: `client.beta.messages.stream(params, { signal, maxRetries })` with `betas: ['server-side-fallback-2026-07-01']` and `fallbacks: 'default'`. Otherwise `client.messages.stream`. With `fallbacks: "default"` no entry sets `speed`. Each fallback attempt runs fast only where the fallback model supports it, so `speed: "fast"` is never forced onto a model that cannot take it.
+- `max_tokens` from `fastOpus.copilot.maxOutputTokens`. Requests always stream.
+- `speed: "fast"` only for the fast model while the speed state is `fast`. Standard requests omit `speed` entirely.
+- `thinking: { type: 'adaptive', display: 'summarized' | 'omitted' }` (from `showThinking`). Opus 5.5 rejects `disabled` and `budget_tokens`.
+- `output_config: { effort }`. Precedence: `modelConfiguration.reasoningEffort`, then `modelConfiguration.effort` (older callers), then `modelOptions`, then the setting (default `high`; the API default for Opus 5.5 is `medium`). VS Code's utility value `none` is not a valid effort and is ignored.
+- `cache_control: { type: 'ephemeral' }` at the top level (automatic caching).
+- **System.** Every System-role message (role value `3` at runtime, not in the stable enum) is joined in order into top-level `system`. Text parts only.
+- **Tools.**
+  - Names are sanitized to `^[a-zA-Z0-9_-]{1,64}$`, with a reverse map so tool calls report the caller's original name. Collisions get a numeric suffix. `input_schema` defaults to `{ type: 'object', properties: {} }`, and a `$schema` key is dropped.
+  - Tool-call ids: one per-request map from the caller's id to the API id, assigned in history order, so the replayed prefix stays byte-identical across requests. Ids that differ only in invalid characters get a suffix instead of colliding. `tool_use.id` and `tool_result.tool_use_id` share the map.
+  - `tool_choice: { type: 'auto' }`. Opus 5.5 returns 400 on `any`/`tool`.
+  - **Required tool mode** (`toolMode === 2`): a trailing `{ role: 'system', content: 'You must respond by calling one of the provided tools.' }` is appended after the last user message (supported on Opus 5.5 without a beta). VS Code does not carry the nudge into the next request, so the last block of the final user turn also gets `cache_control: { type: 'ephemeral' }`. The reusable cache entry then ends before the nudge. A reply without a tool call (and not a refusal) is reported as an error.
+  - With no tool definitions, `tool_use` / `tool_result` blocks in the history are rewritten as text (`(Called tool "x" with input {...})`, `Tool result (id): ...`). The API may reject tool blocks in a request that defines no tools, for example a summarization request that replays an agent conversation.
+- **Messages.**
+  - Text parts; data parts in user turns: PNG/JPEG/GIF/WebP become base64 image blocks (`image/jpg` is normalized to `image/jpeg`), other image types become a one-line text note, PDFs become document blocks, JSON/text become text. Copilot-internal mimes (`cache_control`, `stateful_marker`, `usage`, `context_management`, `thinking`, `phase_data`) are dropped.
+  - Tool-result content can be text parts, data parts or prompt-tsx JSON objects. Text is extracted; raw JSON is never dumped.
+  - **Pairing repair.** A `tool_use` without a result gets a synthetic `tool_result` with `is_error: true` and `"Tool call was cancelled."`. An orphan `tool_result` becomes text. Tool results are moved to the front of their user turn.
+  - Consecutive same-role messages are merged; empty messages are dropped.
+  - **Start and end on a user turn.** A history that starts with the assistant gets a leading user `"(conversation continues)"`. Opus 5.5 rejects assistant prefill, so a history that ends with the assistant gets a trailing user `"Continue."`. Nothing is dropped, so the replayed history stays cache-friendly.
+  - **Thinking is never replayed.** Every thinking part is stripped from history (dropping all prior thinking is allowed for Opus 5.5). Block order is otherwise preserved.
+
+### Stream to response parts (`stream.ts`)
+
+- `text_delta` becomes `LanguageModelTextPart`.
+- `thinking_delta` becomes `LanguageModelThinkingPart` when that class exists at runtime (it is proposal-only in the typings). The id is `<messageId>-thinking-<index>`. A closing empty part with metadata `{ vscode_reasoning_done: true }` ends each thinking block (Copilot's convention).
+- **Tool calls are buffered.** `input_json_delta` is accumulated, and `LanguageModelToolCallPart(id, originalName, input)` is emitted only after the stream ended with stop reason `tool_use` or `end_turn`. Invalid or non-object JSON is an error and nothing runs. On `max_tokens` / `model_context_window_exceeded` with a pending call, the error says the output was truncated. Any other stop reason with a pending call is also an error.
+- **Incomplete streams.** A stream that ends without a stop reason (a proxy or server cut; the SDK does not raise) throws `FastOpusError('incomplete')`. Nothing from it runs and no usage part is emitted.
+- **Notices.** `refusal` ends with a short notice (including `stop_details.category` if present), and its tool calls never run. `max_tokens` and `model_context_window_exceeded` without a pending call end with a short note. A reply with neither text nor tool calls (thinking only) gets a short notice, because Copilot would otherwise show "No response from language model".
+- **Refusal fallback.** A `fallback` content block clears buffered tool calls (they came from the declined model) and announces the new model. Sticky-routed later turns carry no such block: when `message_start` names a model other than `claude-opus-5-5`, or `usage.iterations` contains a `fallback_message` entry, the fallback model is announced once before the first content.
+- **Usage.** A `LanguageModelDataPart` with mime `usage` and JSON `{ prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details: { cached_tokens } }`. `prompt_tokens` includes cache reads and writes. `message_delta` counters are cumulative but may be omitted or null; only a number replaces the `message_start` value, because Copilot drops the part unless every count is a number.
+- `usage.speed` is read from `message_start` (the speed that actually ran) and reported in the status UI, not the requested speed.
+- **Cancellation.** The `CancellationToken` is linked to an `AbortController`. A cancelled request finishes quietly, without an error.
+
+### Fast fallback state machine (`fastState.ts`, loop in `chat.ts`)
+
+`FastSpeedState` is pure (injectable clock). States: `fast`, `cooldown { until, reason }`, `standard-only { reason }`.
+
+- With `fastOpus.fallbackToStandard` on, the fast attempt runs with SDK `maxRetries: 0`. With it off, the request uses normal SDK retries (2) and none of the following applies.
+- **Precondition for every retry:** nothing has been reported to progress yet. After output started, errors surface as-is.
+- **Short 429.** A 429 whose `retry-after-ms` / `retry-after` is at most 3 s is waited out once (abortable) and retried **fast**, because a speed switch would discard the fast prompt cache.
+- **Falls back to one standard retry** (with `maxRetries: 2`) on:
+  - a 429 (`RateLimitError`), except spend-limit errors (`EnforcedSpendLimitReached`, `ContractSpendLimitReached`, or an `error_code` matching `spend_limit`), which are reported as errors;
+  - a 529 / `overloaded_error`;
+  - a speed rejection: a 400 `invalid_request_error` (or untyped) or a 403 `permission_error` whose message matches `/\bspeed\b|fast[ -]mode/i`. There is no documented error code, so the match is trusted only once the standard retry of the same request succeeds. If that retry fails too, the state stays `fast`.
+- **Transient failures** are retried at **fast** speed, up to 2 times, without changing the state: connection errors and timeouts, 408, 409, 5xx except 529, in-stream `api_error`/`timeout_error`, and an incomplete stream. Delay: `retry-after` when it is at most 60 s, else 0.5 s then 1 s (with jitter). Each retry's failure is classified again, so a 429 on a retry still falls back.
+- **Sticky states** (fast and standard do not share the prompt cache, so flapping per request is avoided):
+  - After a 429/529: `cooldown` for `retry-after` (default 60 s, clamped to 1 s .. 15 min). A 429 right after the short wait above gets at least 60 s.
+  - After a verified speed rejection: `standard-only`.
+  - An expired cooldown flips back to `fast` on the next read.
+- **What clears the state** (`refresh`): a new or removed API key, or a `baseUrl` change, resets everything (also the refusal-fallback memory and the client cache). A `fallbackToStandard` change resets everything. Any other Copilot setting change clears `standard-only` but keeps a running cooldown. A **Test Fast Mode** run served fast resets everything.
+- `onDidChangeSpeedState` fires on every change and drives the status bar.
+
+**Rejected refusal-fallback beta.** A 400 whose message names `server-side-fallback-2026-07-01` or `fallbacks` is retried once on the plain endpoint at the same speed. The rejection is remembered for the session (`RefusalFallbackSupport`, reset on a base URL or key change), and the log names `fastOpus.refusalFallback`. It is never classified as a speed problem.
+
+### Token count (`tokenCount.ts`)
+
+`provideTokenCount` never calls the API. It is a local estimate: `ceil(chars / 3.5)` over text, tool calls and tool results. A supported image counts as a fixed 1600 tokens. A PDF counts 3000 per page, where pages are counted from `/Type /Page` objects, else estimated at about 50 KB per page, at most 600 pages. Parts the converter never sends count as nothing (Copilot-internal mimes and unsupported binary data). An unsupported image counts as its one-line note.
+
+### Billed probes (`probe.ts`)
+
+- **Test Fast Mode**: one `messages.stream` request (`max_tokens: 64`, effort `low`, thinking omitted, `maxRetries: 0`, `speed: "fast"`). It reports `usage.speed`, output tokens and duration. Served fast resets the speed state.
+- **Benchmark**: the same ~600-word prompt at fast, then standard speed (`max_tokens: 2000`, effort `low`, `maxRetries: 0`, no refusal fallback). Tokens per second are measured from the first streamed delta, so time to first token is excluded.
+- The commands ask for modal confirmation first, offer to set a key when none is stored or in the environment, and return quietly when cancelled.
+
+## Part B: Claude Agent SDK shim (`src/shim/`)
+
+### Verified VS Code 1.150 agent-host facts
+
+These were verified in VS Code 1.150's `out/vs/platform/agentHost/node/agentHostMain.js`. The shim mirrors them; when VS Code changes them, the shim must follow.
+
+- **SDK override.** The agent host loads the SDK via `process.env.VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT`: `import(pathToFileURL(join(root, 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'sdk.mjs')))`. When the variable is set, `resolveInstalledSdkRoot`/`loadSdkRoot` return it directly and never download. Otherwise the SDK comes from the downloader cache at `<userDataPath>/agent-host/sdk-cache/claude/<version>/<target>`. VS Code does not log that it used the override.
+- **Environment.** The agent host process env is `{...deepClone(process.env), ...}` of the main process. A **user-level** environment variable therefore reaches it after a **full** VS Code restart (a window reload is not enough). The extension host's `process.env` inherits it too, which is how Fast Opus detects whether the shim is active.
+- **product.json.** `<appRoot>/product.json` contains `agentSdks.claude = { version, urlTemplate, integrityByTarget }`, for example `version: "0.3.304"`, `urlTemplate: "https://main.vscode-cdn.net/agent-sdk/claude/0.3.304/{sdkTarget}.tgz"`, and `integrityByTarget: { "win32-x64": "<sha256 hex>" }`. The integrity value must be 64 lowercase hex characters. Only `{sdkTarget}` is substituted in the URL template, and any other placeholder is an error (`product.ts`).
+- **Target.** `<platform>-<arch>` for platform `linux`/`darwin`/`win32` and arch `x64`/`arm64`, with `linux-<arch>-musl` on musl libc, because the Claude SDK has a separate musl package (`sdkTarget.ts` quotes the minified original).
+- **Archive layout.** VS Code extracts the tgz with `tar.x({ file, cwd })` into the target dir without stripping, so the archive root holds `node_modules/` directly.
+- **`.complete` marker.** Each cache dir holds a `.complete` file whose exact content is `v1:<sha256>\n` (the archive's SHA-256). A dir counts as complete only when the marker matches and `node_modules` is a directory. Fast Opus uses the same convention for its own store.
+- **SDK members the agent host calls:** `query`, `startup`, `tool`, `createSdkMcpServer`, `deleteSession`, `forkSession`, `getSessionMessages`, `getSubagentMessages`, `listSubagents`, `listSessions`, `getSessionInfo`. Sessions start with `startup({ options })`, which returns a warm query; `query(...)` is also used.
+- **Options shape.** Agent-host options include `settings: { env: {...}, deniedMcpServers? }` as an **object**, and `settingSources: ['user', 'project', 'local']`. Later the agent host calls `applyFlagSettings({ effortLevel })`, which **merges** into the flag layer (per `sdk.d.ts`), so the injected `fastMode` survives.
+- **Native vs proxy sessions.** The agent host routes a session either through GitHub Copilot (transport kind *proxy*) or through the user's own Anthropic account (*native*). For proxy sessions it puts the Copilot proxy's `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` into `settings.env`. Native sessions have neither.
+- The agent host sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` in `settings.env`.
+- The real `sdk.mjs` resolves its native binary with `createRequire(import.meta.url)`, so importing the real module **in place** (from the store) works.
+
+### Claude Code fast-mode gate
+
+Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI in `test:sdk`:
+
+- Non-interactive sessions other than `claude-vscode` get `sdk_opt_in_required` unless `flagSettings.fastMode === true`. That is exactly the opt-in the shim adds.
+- Fast mode also requires a first-party provider (decided by the credential slots, not by the base URL) and `CLAUDE_CODE_DISABLE_FAST_MODE` unset.
+- The model must carry the catalog `fast_mode` capability or contain `opus-4-8`/`opus-5`. Claude Code therefore sends `speed: "fast"` for Opus 5.5 and not for, say, Sonnet.
+- `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` skips Claude Code's org-level fast-mode availability check, and Claude Code then treats the explicit flag-settings opt-in as sufficient. **No `CLAUDE_CODE_SKIP_*` variables are needed**, and the shim sets none.
+
+**Proxy-mode pass-through.** If the shim added `fastMode` to a Copilot-routed session, the bundled CLI would send `speed: "fast"` to the Copilot proxy, which forwards it to Copilot's API. The shim therefore never touches a session whose `settings.env` has `ANTHROPIC_BASE_URL` or `ANTHROPIC_AUTH_TOKEN`. It passes the options through unchanged and logs `skipped: "copilot-routed"`. The integration test verifies this with the real SDK and CLI.
+
+### On-disk layout
+
+`<home>` is `%LOCALAPPDATA%\fast-opus` on Windows and `$XDG_DATA_HOME/fast-opus` (default `~/.local/share/fast-opus`) elsewhere (`paths.ts`). It is overridable for tests.
+
+```
+<home>/sdk-store/claude/<version>/<target>/node_modules/@anthropic-ai/...   the real SDK
+<home>/sdk-store/claude/<version>/<target>/.complete                         "v1:<sha256>\n", same convention as VS Code
+<home>/claude-sdk-shim/                                                      the env var points here
+<home>/claude-sdk-shim/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs       generated shim
+<home>/claude-sdk-shim/node_modules/@anthropic-ai/claude-agent-sdk/package.json  {"name":"@anthropic-ai/claude-agent-sdk","version":"<real>+fast-opus","type":"module","main":"sdk.mjs","exports":{".":"./sdk.mjs"}}
+<home>/claude-sdk-shim/fast-opus-shim.json   {"schema":1,"fastMode":true,"sdkVersion":"...","sdkPath":"...","generatedBy":"fast-opus@x.y.z"}
+<home>/claude-sdk-shim/installs.json         {"schema":1,"installs":{"<installKey>":{sdkVersion,sdkPath,sha256,vscodeCacheRoot,appRoot,seenAt}}}
+<home>/claude-sdk-shim/shim.log              JSON lines written by sdk.mjs, rotated to shim.log.1 above 256 KB
+<home>/store.lock/owner.json                 cross-process lock
+```
+
+- **Store copy.** The SDK is hard-linked from VS Code's own cache when that cache's `.complete` marker matches the SHA-256 in `product.json`. Files are copied when hard links fail. Otherwise the archive is downloaded from `urlTemplate`, SHA-256-verified (size capped at 1 GB) and extracted. VS Code's cache is only ever read.
+- **`fast-opus-shim.json`** is the live config. `sdkVersion`/`sdkPath` belong to the installation that generated the shim and serve as the default for unknown installations.
+- **`installs.json`** registers every VS Code installation that uses the shared shim. The `installKey` is `dirname(process.execPath)` (lowercased on Windows), or on macOS the `.app` bundle (the extension host and the agent host are different helper apps inside it). Stable, Insiders and portable copies share one env var and one shim root, so each one registers its SDK version. Records not refreshed for 60 days are dropped; a record's `seenAt` is refreshed at most weekly.
+- **`shim.log`** lines: `at`, `fn` (`query`/`startup`/`prewarm`), `model` (sanitized), `fastMode` (applied or not), `skipped` (`copilot-routed`), `sdk` (loaded version) and `expectedSdk` (when it differs from the loaded one).
+
+### Generated shim (`shimFiles.ts`)
+
+`sdk.mjs` is ESM with no dependencies beyond Node built-ins. There are two variants:
+
+- **Dynamic** (used when the real `sdk.mjs` ends in one parseable `export { a as b, ... }` list that contains every member the agent host calls). The module embeds the install registry and at load time picks the SDK copy for `installKey(process.execPath)`, then runs `const real = await import(<that copy>)` and `export const { <names> } = real`, where the names are the union of all registered copies' exports. Candidate order:
+  1. When the running VS Code's `product.json` (via `process.resourcesPath`, else the recorded `appRoot`) expects a different version than the one registered: a verified copy of that version in the store, then in VS Code's own cache.
+  2. This installation's registered store copy.
+  3. VS Code's cache of that version.
+  4. Any other registered copy.
+  5. Finally the registered path, unverified (the import then fails as it would have without the shim).
+
+  Candidates with a known SHA-256 must carry the matching marker. A copy counts only when `sdk.mjs` and the native binary are present. `export const __fastOpus = { selected, installKey }` exposes the choice for tests and diagnostics.
+- **Static** (fallback when the export list cannot be parsed): `import * as real from '<file URL>'; export * from '<file URL>';`. Local exports shadow star exports.
+- Both re-export `default` when the real module has one.
+
+`query(params)`, `startup(params)` and `prewarm(params)` (when the real SDK has it) wrap the options:
+
+- `fast-opus-shim.json` is read **at call time**, so toggling fast mode needs no restart (it applies to sessions started afterwards).
+- Any config read error means pass-through: no surprise cost.
+- When `fastMode` is true, `options.settings` becomes `{ ...settings, fastMode: true }`. `settings` may be an object, a JSON string, or a path to a JSON file (resolved against `options.cwd`). On a parse failure the options pass through.
+- Copilot-routed sessions are passed through (see above).
+- Only the options object and `params` are shallow-copied. Functions, hooks, the prompt and the abort controller are preserved as-is, and the caller's object is returned unchanged when nothing changes.
+- Logging to `shim.log` never throws. No config, settings or logging problem can make a call fail.
+
+### User environment variable (`envVar.ts`)
+
+- Interface `UserEnvVar { get, set, unset, automatic? }`, injected in tests so they never write the real user environment.
+- **Windows:** PowerShell `[Environment]::SetEnvironmentVariable(name, value, 'User')`, which persists to `HKCU\Environment` and broadcasts `WM_SETTINGCHANGE`. It runs via `execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script])`, with name and value passed through environment variables of the child, never interpolated into the script. `get` reads the User scope.
+- **macOS and Linux:** no automatic setter (`automatic: false`). `set`/`unset` throw `ManualEnvVarSetupError` with instructions: `launchctl setenv` on macOS, `~/.config/environment.d/fast-opus.conf` on Linux. `get` reads what it can see (macOS: read-only `launchctl getenv`; Linux: that file). Because a value set elsewhere (a shell profile) stays invisible, a process that has the variable counts as `active` on these platforms, and `disable` hands out the manual removal step whenever this process loads the shim.
+
+### Manager (`shimManager.ts`)
+
+`ClaudeAgentShimManager` is VS Code-free. The extension passes in `appRoot`, `userDataPath` (derived from `context.globalStorageUri` in `hostPaths.ts`), `logsDir`, `extensionVersion` and, in tests, `home`, `envVar`, `processEnv`, `fetchImpl`, `sdkTarget`, `execPath`, `lockStaleMs` and `now`.
+
+**States** (`ShimStatus.state`):
+
+| State | Meaning |
+| --- | --- |
+| `not-installed` | Env var unset and not loaded by this process. |
+| `pending-restart` | User env var points at the shim root, but this VS Code process does not have it yet. |
+| `active` | `process.env.VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT` is the shim root. |
+| `disabled-pending-restart` | Env var removed, but this process still has it. |
+| `foreign-override` | The env var points somewhere else (a developer override). Fast Opus never touches it. |
+| `error` | The env var could not be read, or the shim/store files the env var depends on are missing or damaged. |
+
+`ShimStatus` also carries `fastMode`, `expectedSdkVersion`, `shimSdkVersion`, `sdkTarget`, `shimRoot`, `lastActivity` (from the `shim.log` tail), `agentHostConfirmed` (`agenthost.log` of this session mentions the shim root, or the shim logged activity after that log was created), `lastSdkSource` (`store` / `vscode-cache` / `download`) and human-readable `problems`.
+
+**Operations:**
+
+- `enable(progress?, signal?, { fastMode? })`: refuses on a foreign override, ensures the SDK is in the store, generates the shim, and sets the user env var.
+- `disable()`: writes `fastMode: false` immediately (not queued behind a download), aborts any in-flight `enable`/`repair`/`ensureUpToDate`, then unsets the env var only if it points at the shim root.
+- `setFastMode(on)`: live toggle via `fast-opus-shim.json`. It does not wait behind a long operation. Config writes have their own queue (the last request wins), and a shim regenerated afterwards keeps the toggled value.
+- `repair(...)`: re-verifies the store copy, re-populates whatever fails the health check, and regenerates the shim.
+- `ensureUpToDate(...)`: runs on activation when the shim is installed. It regenerates when this installation's registered version differs from `product.json`, its copy is unhealthy, the shim entry is missing, this installation is not registered, or `generatedBy` is another Fast Opus version (so template fixes reach existing installs). Changes apply at the next agent-host start.
+
+**Rules:**
+
+- **fastMode is never silently turned on.** Whenever the config is (re)written, the value is: the latest `setFastMode`/`disable` in this session, else the passed `fastMode` (the extension passes `fastOpus.claudeAgent.fastMode`), else the previous config's value, else `false`. `enable` defaults to `true`.
+- **Cross-process lock** (`lock.ts`). Store population, shim generation (`installs.json` is read-modify-write) and GC run under `<home>/store.lock`. The lock is mkdir-based, with `owner.json` holding pid, hostname, a token and a heartbeat refreshed every 15 s. A waiter breaks the lock when the owner pid on the same host is gone or the heartbeat is older than 2 min, and waits honor the AbortSignal.
+- **Replacing store copies.** Inside the lock the store dir is re-checked. A healthy dir is never removed. An unhealthy one is renamed to `<target>.deleting.<uuid>` before the new copy (populated in a temp sibling dir) is renamed in. `.complete` is written only after `sdk.mjs` and the native binary are present.
+- **Health** = the marker matches, `node_modules` is a directory, and `sdk.mjs` and `node_modules/@anthropic-ai/claude-agent-sdk-<target>/claude(.exe)` exist.
+- **GC** keeps the expected version, this installation's previous version, the config's previous default (a running agent host may still spawn its binary), and every version an installation registered in the last 60 days. Beyond that it keeps the newest others up to 2 versions in total. Temp dirs are swept only when older than 24 h; `.deleting.` dirs always. Failures (such as a locked `claude.exe`) are logged and retried at the next GC.
+- All file writes are atomic (temp file, then rename, with retries for transient Windows rename errors).
+
+### Uninstall hook (`uninstallCore.ts`, `src/uninstall.ts`)
+
+`vscode:uninstall` runs `node ./dist/uninstall.js` under plain Node, so it must not import `vscode`. If the user env var equals the shim root, the hook unsets it. It sets `fastMode: false` in the shim config. The shim files are kept, because the still-running VS Code main process may point at them until it restarts. The hook never throws and prints what it did.
+
+## Part C: Extension integration
+
+- **`activate`** (`extension.ts`):
+  1. Creates the `Fast Opus` LogOutputChannel and a redacting logger (`outputLog.ts`, `redact.ts`).
+  2. Registers the provider.
+  3. Creates the shim manager. In `ExtensionMode.Test` the manager gets a home under the extension's global storage and an in-memory env var store, so extension tests never touch the real user environment or `%LOCALAPPDATA%\fast-opus`.
+  4. Creates the status bar item and registers the commands.
+  5. Returns the exported API.
+- **Background upkeep** runs after activation. When the shim state is `active`, `pending-restart` or `error`, the extension calls `ensureUpToDate` with an AbortSignal tied to deactivation plus a 30-minute timeout. Afterwards it applies `fastOpus.claudeAgent.fastMode`, and does so again whenever the setting changes (but not after *Disable*: the setting must not switch a disabled shim back on). Then it runs the one-time legacy check.
+- **Settings** (`contributes.configuration`, `config.ts`): all `application`-scoped, so a workspace cannot raise cost guards or redirect the API key. Values are validated (enums, integer ranges, base URL) before they reach the API. `capabilities.untrustedWorkspaces.supported: true` (no workspace input is used) and `capabilities.agentsWindow.supported: true` (VS Code 1.150 does not load an extension with `main` in the Agents window otherwise).
+- **Activation.** `contributes.languageModelChatProviders` generates the provider activation event. `onStartupFinished` is kept too, for the status bar and shim upkeep.
+- **Status bar** (`statusBar.ts`, `statusText.ts`): `$(zap) Fast Opus`, with a markdown tooltip of both halves. It has a warning background during a cooldown or `standard-only`, and while the shim is in `error`, `pending-restart` or `disabled-pending-restart`. Clicking it opens **Show Status**. Window focus re-reads the shim status at most every 30 s, since `shim.log` is written by the agent host in another process.
+- **Commands** (`commands.ts`): Set/Clear API key (secret storage; a key not starting with `sk-ant-` gets a warning but can still be saved), Show Status (a quick pick with actions), Enable/Disable/Repair for the Claude agent, Test Fast Mode, Benchmark, Show Log, Show Legacy Setup Report. Repair runs only while the shim is installed (it offers Enable otherwise), and mentions a restart only when a fresh SDK copy was put in place.
+- **Legacy detection** (`legacy.ts` core, `legacyUi.ts` UI) is read-only. It looks for the extensions `local.opus-fast-lm` and `local.claude-fast-mode`. In Claude Code's user settings (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`; comments and trailing commas are tolerated) it looks for `env.CLAUDE_CODE_EXTRA_BODY` with `speed`, `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` remapped to Opus, a loopback `env.ANTHROPIC_BASE_URL`, `fast/` rows in `modelPicker`, and `env.CLAUDE_CODE_SKIP_FAST_MODE*` keys (info only). Findings name keys, never secret values. A one-time notification (keyed by a findings signature in `globalState`) offers a markdown report with manual cleanup steps. Fast Opus never modifies those files.
+- **Exported API** (`api.ts`): `{ apiVersion: 1, vendor, modelIds, agentSdkFastOptions(): { settings: { fastMode: true } }, getStatus(): Promise<{ copilot: SpeedState; claudeAgent: ShimStatus }> }`.
+
+## Module map
+
+| File | Purpose |
+| --- | --- |
+| `src/extension.ts` | Entry point: wires provider, shim manager, status bar, commands, legacy check; background shim upkeep; test-mode isolation. |
+| `src/commands.ts` | Command handlers and the Show Status quick pick. |
+| `src/config.ts` | Reads and validates `fastOpus.*` settings (VS Code-free). |
+| `src/api.ts` | The API returned from `activate()`. |
+| `src/statusBar.ts` | The status bar item. |
+| `src/statusText.ts` | Status wording shared by the tooltip and the status view (VS Code-free). |
+| `src/legacy.ts` | Read-only detection of earlier fast-mode setups, JSONC parsing, report rendering (VS Code-free). |
+| `src/legacyUi.ts` | One-time legacy notification and markdown report. |
+| `src/hostPaths.ts` | Derives the VS Code user data dir from the global storage path. |
+| `src/log.ts` | `Logger` interface, console and memory loggers, `describeError`. |
+| `src/outputLog.ts` | Logger backed by the LogOutputChannel; redacts every line. |
+| `src/redact.ts` | Masks API keys, auth headers, credential query parameters and URL user info. |
+| `src/uninstall.ts` | `vscode:uninstall` entry (plain Node). |
+| `src/vscode-runtime.d.ts` | Typings for runtime-only LM API fields in VS Code 1.150. |
+| `src/provider/index.ts` | Public surface of the provider. |
+| `src/provider/types.ts` | Shared types and constants (vendor, model ids, `SpeedState`, `FastOpusError`). |
+| `src/provider/vscodeProvider.ts` | The only provider module that imports `vscode`: the `LanguageModelChatProvider`, refresh rules, probes. |
+| `src/provider/models.ts` | Model metadata and the `reasoningEffort` configuration schema. |
+| `src/provider/client.ts` | Anthropic client construction and caching; explicit base URL. |
+| `src/provider/convert.ts` | VS Code messages to Messages API `system`/`messages`/`tools`. |
+| `src/provider/request.ts` | Request body builder; `modelOptions` and effort resolution. |
+| `src/provider/stream.ts` | Stream events to response parts; stop reasons, notices, usage part. |
+| `src/provider/chat.ts` | One chat turn: fast attempt, retries, standard fallback, refusal-fallback beta handling, error mapping. |
+| `src/provider/fastState.ts` | Error classification and the sticky speed state machine. |
+| `src/provider/tokenCount.ts` | Local token estimate. |
+| `src/provider/probe.ts` | Test Fast Mode and Benchmark requests. |
+| `src/shim/index.ts` | Public surface of the shim. |
+| `src/shim/shimManager.ts` | `ClaudeAgentShimManager`: states, enable/disable/repair/upkeep, GC. |
+| `src/shim/shimFiles.ts` | Generated `sdk.mjs` (both variants), `package.json`, config, install registry, activity log parsing. |
+| `src/shim/sdkStore.ts` | Store population (hard link from VS Code's cache or verified download), health checks, GC. |
+| `src/shim/product.ts` | `product.json` `agentSdks.claude`, URL template, `.complete` marker format. |
+| `src/shim/sdkTarget.ts` | Mirror of VS Code's SDK target computation. |
+| `src/shim/envVar.ts` | User environment variable: Windows setter, macOS/Linux manual instructions. |
+| `src/shim/lock.ts` | Cross-process directory lock with heartbeat. |
+| `src/shim/fsUtil.ts` | Atomic writes, rename retries, hard-link-or-copy tree, hashing. |
+| `src/shim/paths.ts` | Default `<home>` per OS. |
+| `src/shim/uninstallCore.ts` | Uninstall hook logic. |
+
+`esbuild.mjs` bundles `src/extension.ts` into `dist/extension.js` (with `vscode` external) and `src/uninstall.ts` into `dist/uninstall.js`. `tsc` compiles `src/` and `test/` to `out/` for the tests.
+
+## Tests
+
+No test makes billed API calls, and no test reads or writes the real user environment variable, `~/.claude`, or Fast Opus's real data directory.
+
+```sh
+npm ci
+npm test             # unit tests (node:test), network only to 127.0.0.1
+npm run test:sdk     # shim + real Claude Agent SDK + real Claude Code CLI against a mock upstream
+npm run test:vscode  # extension-host tests in an isolated VS Code instance
+npm run test:all     # all three
+```
+
+### Unit tests (`test/unit/`, `npm test`)
+
+Compiled by `tsc` to `out/test/unit` and run with `node --test`.
+
+- `provider.*.test.ts` run the real `@anthropic-ai/sdk` against `test/mock/anthropicServer.ts`, a scripted SSE mock that records every request's body and headers. They use dummy keys. Coverage:
+  - conversion (system join, tools, images, pairing repair, prefill guard, thinking stripped, `_` modelOptions dropped);
+  - request fields (speed, effort precedence, thinking display, `cache_control`, `fallbacks`/`betas`, no sampling parameters), and the required-tool nudge;
+  - streaming of text, thinking and buffered tool calls;
+  - stop reasons, notices, incomplete streams and omitted usage counters;
+  - every fallback path (cooldown, short 429 wait, 529, verified speed rejection, no retry after output, spend limits, transient retries, rejected beta, sticky refusal fallback, 403 wording);
+  - cancellation and credentials.
+- `provider.fastState.test.ts` covers the state machine.
+- `shimGenerated.test.ts` and `shimDynamic.test.ts` generate shims against a fake SDK in a temp dir, import them, and check fastMode injection for every `settings` form, pass-through of other exports, live toggling, fail-safe pass-through, Copilot-routed sessions, log rotation, `prewarm`, and per-installation SDK selection.
+- `shimManager.test.ts` uses an injected env var and process env. It covers the state machine, the foreign-override refusal, store population (hard links from a fake VS Code cache, marker match and mismatch, download through an injected `fetch` serving a generated tgz, SHA-256 failure), GC, lock races, the install registry, and fastMode during long operations.
+- `shimSupport.test.ts` covers the Windows env var setter (injected `execFile`), manual instructions, the uninstall hook, the SDK target and product helpers.
+- `legacy.test.ts` covers JSONC parsing, findings (with secret-bearing fixtures in `test/fixtures/legacy/` that must never leak into reports) and report rendering.
+- `integration.modules.test.ts` covers config validation, redaction, the exported API, status wording and host paths.
+
+### Real SDK integration (`test/integration/`, `npm run test:sdk`)
+
+`shimRealSdk.test.ts` is the key proof that the shim works:
+
+- It needs a completed VS Code SDK cache at `%APPDATA%\Code\agent-host\sdk-cache\claude\<version>\<target>`, which VS Code creates once the built-in Claude agent has been used. Without the cache, the test skips with a message.
+- It writes a `product.json` describing the cached version (with a download URL that must never be hit), enables the shim into a temp home with an in-memory env var, and hard-links the store from the cache.
+- It runs `startup()` and `query()` through the shim. Claude Code runs fully isolated: temp `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `CLAUDE_CONFIG_DIR` and `TEMP`, a dummy key, and `ANTHROPIC_BASE_URL` pointing at `test/mock/cliUpstream.ts`.
+- The session options are modeled on the agent host's native sessions.
+- It asserts:
+  - with fastMode on, the main Opus 5.5 request carries `speed: "fast"`;
+  - with fastMode off (config toggle, no re-import), there is no `speed`;
+  - a non-fast model (`claude-sonnet-5-5`) gets no `speed`;
+  - a Copilot-routed session gets no `speed`;
+  - the dynamic shim loaded the copy registered for this installation;
+  - `shim.log` recorded each call.
+
+### Extension-host tests (`test/vscode/`, `npm run test:vscode`)
+
+- `run.ts` starts VS Code from `C:\Program Files\Microsoft VS Code\Code.exe`, or from `FAST_OPUS_TEST_CODE_EXE` when set; it fails with a message when neither exists.
+- The instance uses a temp `--user-data-dir` and `--extensions-dir`, `--disable-extensions` (except Fast Opus under development) and `--disable-workspace-trust`.
+- User settings point `fastOpus.baseUrl` at the mock server and turn off the built-in Claude and Codex agents and prewarming.
+- The child environment is built from an allowlist, with a dummy `ANTHROPIC_API_KEY` and an isolated `ANTHROPIC_CONFIG_DIR`, so real credentials and proxy URLs never reach it.
+- Only processes whose command line contains the unique user-data dir are killed afterwards.
+- The mocha suite (`suite/extension.test.ts`, with `control.ts` for scripting the mock) checks:
+  - command registration and the exported API;
+  - model registration;
+  - streaming with `speed: "fast"`, the effort, and no sampling parameters;
+  - effort setting changes;
+  - a tool-call round trip;
+  - cancellation;
+  - a 429 fallback with cooldown.
+- *Enable Fast Mode for Claude Agent* is deliberately not run there.
+
+## Invariants
+
+Keep these when changing the code:
+
+- Never write VS Code's own SDK cache (`<userData>/agent-host/sdk-cache`). Only read it and hard-link from it.
+- Never replace a foreign `VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT`, and only unset it when it points at the Fast Opus shim root.
+- Never modify Claude Code's settings files. Legacy detection is read-only.
+- Never log or persist secrets. Redaction in `redact.ts` is a safety net, not a license.
+- Tests stay hermetic: temp dirs for every path, an injected env var setter, isolated `HOME`/`USERPROFILE`/`CLAUDE_CONFIG_DIR` for a real CLI, mock upstreams, dummy keys, no billed calls.

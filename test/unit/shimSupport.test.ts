@@ -1,0 +1,172 @@
+// envVar implementations (no real writes), uninstall logic, SDK target and product helpers.
+import assert from 'node:assert/strict';
+import { promises as fsp } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { describe, it } from 'node:test';
+import { createManualUserEnvVar, createWindowsUserEnvVar, ManualEnvVarSetupError, SDK_ROOT_ENV_VAR, type ExecFileFn, type UserEnvVar } from '../../src/shim/envVar';
+import { samePath } from '../../src/shim/fsUtil';
+import { defaultFastOpusHome } from '../../src/shim/paths';
+import { archiveSha256ForTarget, completeMarkerContent, expandSdkUrl, readClaudeSdkProductInfo } from '../../src/shim/product';
+import { computeSdkTarget } from '../../src/shim/sdkTarget';
+import { readShimConfig, shimRootFor, writeShimConfig } from '../../src/shim/shimFiles';
+import { runUninstall } from '../../src/shim/uninstallCore';
+
+describe('Windows user env var (injected execFile)', () => {
+  const recorder = (stdout = ''): { exec: ExecFileFn; calls: { file: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] } => {
+    const calls: { file: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
+    return { calls, exec: async (file, args, options) => { calls.push({ file, args, env: options.env }); return { stdout, stderr: '' }; } };
+  };
+
+  it('passes name and value through env vars, never in the script', async () => {
+    const r = recorder();
+    const ev = createWindowsUserEnvVar(r.exec, { SystemRoot: 'C:\\Windows' });
+    const tricky = "C:\\x'; Remove-Item -Recurse C:\\ ; '$(evil)";
+    await ev.set('MY_VAR', tricky);
+    const call = r.calls[0];
+    assert.equal(call.file, 'powershell.exe');
+    assert.deepEqual(call.args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-Command']);
+    const script = call.args[3];
+    assert.ok(script.includes("SetEnvironmentVariable($env:FAST_OPUS_ENV_NAME, $env:FAST_OPUS_ENV_VALUE, 'User')"));
+    assert.ok(!script.includes(tricky) && !script.includes('MY_VAR'));
+    assert.equal(call.env.FAST_OPUS_ENV_NAME, 'MY_VAR');
+    assert.equal(call.env.FAST_OPUS_ENV_VALUE, tricky);
+    assert.equal(call.env.SystemRoot, 'C:\\Windows');
+  });
+
+  it('unset passes $null; get maps empty output to undefined', async () => {
+    const r = recorder();
+    const ev = createWindowsUserEnvVar(r.exec, {});
+    await ev.unset('MY_VAR');
+    assert.ok(r.calls[0].args[3].includes("SetEnvironmentVariable($env:FAST_OPUS_ENV_NAME, $null, 'User')"));
+    assert.equal(await ev.get('MY_VAR'), undefined);
+    assert.ok(r.calls[1].args[3].includes("GetEnvironmentVariable($env:FAST_OPUS_ENV_NAME, 'User')"));
+    const r2 = recorder('C:\\Users\\me\\AppData\\Local\\fast-opus\\claude-sdk-shim');
+    assert.equal(await createWindowsUserEnvVar(r2.exec, {}).get('MY_VAR'), 'C:\\Users\\me\\AppData\\Local\\fast-opus\\claude-sdk-shim');
+  });
+
+  it('rejects invalid names and empty values', async () => {
+    const ev = createWindowsUserEnvVar(recorder().exec, {});
+    await assert.rejects(ev.set('BAD NAME', 'x'), /Invalid environment variable name/);
+    await assert.rejects(ev.set('OK', ''), /empty/);
+  });
+
+  it('real PowerShell read of a variable that does not exist (read-only)', { skip: process.platform !== 'win32' }, async () => {
+    const ev = createWindowsUserEnvVar();
+    assert.equal(await ev.get(`FAST_OPUS_TEST_NONEXISTENT_${process.pid}`), undefined);
+  });
+});
+
+describe('manual (macOS/Linux) env var', () => {
+  it('set/unset throw instructions; Linux get reads our environment.d file', async () => {
+    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-env-'));
+    try {
+      const mac = createManualUserEnvVar('darwin', tmp, {});
+      assert.equal(mac.automatic, false);
+      await assert.rejects(mac.set('X_VAR', '/p'), (e: unknown) => e instanceof ManualEnvVarSetupError && /launchctl setenv X_VAR "\/p"/.test(e.instructions));
+      await assert.rejects(mac.unset('X_VAR'), /launchctl unsetenv X_VAR/);
+      const calls: string[][] = [];
+      const macRead = createManualUserEnvVar('darwin', tmp, {}, async (file, args) => {
+        calls.push([file, ...args]);
+        return { stdout: '/Users/me/.local/share/fast-opus/claude-sdk-shim\n', stderr: '' };
+      });
+      assert.equal(await macRead.get('X_VAR'), '/Users/me/.local/share/fast-opus/claude-sdk-shim');
+      assert.deepEqual(calls, [['launchctl', 'getenv', 'X_VAR']], 'read-only launchctl call');
+      const macFails = createManualUserEnvVar('darwin', tmp, {}, async () => {
+        throw new Error('no launchctl');
+      });
+      assert.equal(await macFails.get('X_VAR'), undefined);
+      const linux = createManualUserEnvVar('linux', tmp, {});
+      await assert.rejects(linux.set('X_VAR', '/p'), /environment\.d/);
+      assert.equal(await linux.get('X_VAR'), undefined);
+      const file = path.join(tmp, '.config', 'environment.d', 'fast-opus.conf');
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await fsp.writeFile(file, '# c\nOTHER=1\nX_VAR="/home/me/.local/share/fast-opus/claude-sdk-shim"\n');
+      assert.equal(await linux.get('X_VAR'), '/home/me/.local/share/fast-opus/claude-sdk-shim');
+    } finally {
+      await fsp.rm(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('uninstall hook logic', () => {
+  const memEnv = (initial?: string): UserEnvVar & { values: Map<string, string> } => {
+    const values = new Map<string, string>(initial ? [[SDK_ROOT_ENV_VAR, initial]] : []);
+    return { values, get: async (n) => values.get(n), set: async (n, v) => void values.set(n, v), unset: async (n) => void values.delete(n) };
+  };
+
+  it('unsets our env var, turns fastMode off, keeps files', async () => {
+    const home = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-un-'));
+    try {
+      const root = shimRootFor(home);
+      await writeShimConfig(root, { schema: 1, fastMode: true, sdkVersion: '1', sdkPath: 'x', generatedBy: 'y' });
+      const env = memEnv(root);
+      const lines = await runUninstall({ home, envVar: env, print: () => undefined });
+      assert.equal(env.values.has(SDK_ROOT_ENV_VAR), false);
+      assert.equal((await readShimConfig(root))?.fastMode, false);
+      assert.ok(lines.some((l) => l.includes('removed')));
+    } finally {
+      await fsp.rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves a foreign value alone and never throws', async () => {
+    const home = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-un-'));
+    try {
+      const env = memEnv('D:\\dev\\sdk');
+      const lines = await runUninstall({ home, envVar: env, print: () => undefined });
+      assert.equal(env.values.get(SDK_ROOT_ENV_VAR), 'D:\\dev\\sdk');
+      assert.ok(lines.some((l) => l.includes('left unchanged')));
+      const broken: UserEnvVar = { get: async () => { throw new Error('denied'); }, set: async () => undefined, unset: async () => undefined };
+      const lines2 = await runUninstall({ home, envVar: broken, print: () => { throw new Error('stdout closed'); } });
+      assert.ok(lines2.some((l) => l.includes('denied')));
+    } finally {
+      await fsp.rm(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('SDK target (mirrors agentHostMain.js Yue)', () => {
+  it('computes VS Code targets', () => {
+    assert.equal(computeSdkTarget({ platform: 'win32', arch: 'x64', libc: undefined }), 'win32-x64');
+    assert.equal(computeSdkTarget({ platform: 'win32', arch: 'arm64', libc: undefined }), 'win32-arm64');
+    assert.equal(computeSdkTarget({ platform: 'darwin', arch: 'arm64', libc: undefined }), 'darwin-arm64');
+    assert.equal(computeSdkTarget({ platform: 'linux', arch: 'x64', libc: 'glibc' }), 'linux-x64');
+    assert.equal(computeSdkTarget({ platform: 'linux', arch: 'arm64', libc: 'musl' }), 'linux-arm64-musl');
+    assert.equal(computeSdkTarget({ platform: 'linux', arch: 'x64', libc: 'musl' }, false), 'linux-x64');
+    assert.equal(computeSdkTarget({ platform: 'win32', arch: 'ia32', libc: undefined }), undefined);
+    assert.equal(computeSdkTarget({ platform: 'freebsd', arch: 'x64', libc: undefined }), undefined);
+  });
+});
+
+describe('product helpers and paths', () => {
+  it('reads agentSdks.claude, validates integrity, expands the URL', async () => {
+    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-prod-'));
+    try {
+      await assert.rejects(readClaudeSdkProductInfo(tmp), /Cannot read/);
+      await fsp.writeFile(path.join(tmp, 'product.json'), JSON.stringify({ nameShort: 'Code' }));
+      await assert.rejects(readClaudeSdkProductInfo(tmp), /no product.agentSdks.claude/);
+      const sha = 'c'.repeat(64);
+      await fsp.writeFile(path.join(tmp, 'product.json'), JSON.stringify({ agentSdks: { claude: { version: '0.3.304', urlTemplate: 'https://h/{sdkTarget}.tgz', integrityByTarget: { 'win32-x64': sha, 'linux-x64': 'C'.repeat(64) } } } }));
+      const info = await readClaudeSdkProductInfo(tmp);
+      assert.equal(info.version, '0.3.304');
+      assert.equal(archiveSha256ForTarget(info, 'win32-x64'), sha);
+      assert.throws(() => archiveSha256ForTarget(info, 'linux-x64'), /integrity/); // VS Code requires lowercase
+      assert.throws(() => archiveSha256ForTarget(info, 'darwin-arm64'), /integrity/);
+      assert.equal(expandSdkUrl(info.urlTemplate, 'win32-x64'), 'https://h/win32-x64.tgz');
+      assert.throws(() => expandSdkUrl('https://h/{version}/{sdkTarget}', 'x'), /unknown placeholder \{version\}/);
+      assert.equal(completeMarkerContent(sha), `v1:${sha}\n`);
+    } finally {
+      await fsp.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('default home per OS and path comparison', () => {
+    assert.equal(defaultFastOpusHome({ LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local' }, 'win32', 'C:\\Users\\me'), 'C:\\Users\\me\\AppData\\Local\\fast-opus');
+    assert.equal(defaultFastOpusHome({}, 'win32', 'C:\\Users\\me'), 'C:\\Users\\me\\AppData\\Local\\fast-opus');
+    assert.equal(defaultFastOpusHome({}, 'linux', '/home/me'), '/home/me/.local/share/fast-opus');
+    assert.equal(defaultFastOpusHome({ XDG_DATA_HOME: '/data' }, 'darwin', '/Users/me'), '/data/fast-opus');
+    assert.equal(samePath('C:\\A\\B\\', 'c:/a/b', 'win32'), true);
+    assert.equal(samePath('/a/B', '/a/b', 'linux'), false);
+  });
+});

@@ -1,0 +1,11 @@
+node_modules/
+out/
+dist/
+.vscode-test/
+*.vsix
+*.tgz
+*.log
+*.bak
+*.orig
+.env
+.env.*
