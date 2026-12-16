@@ -40,7 +40,7 @@ Then reload VS Code and continue with [Copilot Chat](#copilot-chat) and, optiona
 ## Copilot Chat
 
 1. Run **Fast Opus: Set Anthropic API Key**. The key is kept in VS Code's secret storage. If you skip this, Fast Opus uses `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or an `ant` profile from the environment, if one is present.
-2. In the Copilot Chat model picker, choose **Claude Opus 5.5 (Fast)**. You may need to enable it under *Manage Models* first. The model is also available in the Agents window.
+2. In the Copilot Chat model picker, choose **Claude Opus 5.5 (Fast)**. You may need to enable it under *Manage Models* first. The model is also available in the Agents window, and Copilot's agent-host sessions can pick it too: VS Code bridges extension models into them (`chat.agentHost.byokModels.enabled`, on by default).
 3. Optional: use the picker's *configure model* menu to choose an effort level (low to max). The default comes from `fastOpus.copilot.effort` (`high`). The option uses VS Code's standard `reasoningEffort` key, so agent sessions that pick a reasoning effort for the model use it too.
 
 How requests behave:
@@ -81,6 +81,8 @@ VS Code runs its Claude agent in a separate *agent host* process. That process l
 3. Run **Fast Opus: Show Status**. The Claude agent row should read *Active, fast mode on for new sessions*. After your first agent request it also shows the last call the shim saw.
 
 The shim reads `fast-opus-shim.json` whenever a Claude agent session starts. **`fastOpus.claudeAgent.fastMode`** (or *Pause/Resume* in the status view) therefore switches fast mode off or on without a restart, **for sessions started afterwards**. A chat that is already open keeps the mode it started with until you start a new chat or restart VS Code.
+
+With the shim active, typing **`/fast`** in a Claude agent chat toggles fast mode for that chat only ("Fast mode OFF (this session only)"); type it again to turn it back on. Without the shim, `/fast` reports that fast mode is not available in the Agent SDK. Don't use `/fast` to check the state, since it flips it; use **Fast Opus: Show Status**.
 
 Claude Code itself decides which requests get `speed: "fast"`. Opus 5.5 gets it; models without fast mode (for example Sonnet) do not. Claude Code also handles fast-mode cooldown and fallback on its own.
 
