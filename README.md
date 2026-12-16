@@ -82,7 +82,7 @@ VS Code runs its Claude agent in a separate *agent host* process. That process l
 
 The shim reads `fast-opus-shim.json` whenever a Claude agent session starts. **`fastOpus.claudeAgent.fastMode`** (or *Pause/Resume* in the status view) therefore switches fast mode off or on without a restart, **for sessions started afterwards**. A chat that is already open keeps the mode it started with until you start a new chat or restart VS Code.
 
-With the shim active, typing **`/fast`** in a Claude agent chat toggles fast mode for that chat only ("Fast mode OFF (this session only)"); type it again to turn it back on. Without the shim, `/fast` reports that fast mode is not available in the Agent SDK. Don't use `/fast` to check the state, since it flips it; use **Fast Opus: Show Status**.
+**Avoid `/fast` in Claude agent chats.** With the shim active, `/fast` turns fast mode *off* for that chat ("Fast mode OFF (this session only)"), but with an API key it cannot turn it back on: the off switch overwrites the session's `fastMode` flag setting, and Claude Code then refuses `/fast` with "Fast mode is not available in the Agent SDK" (its own `/fast` opt-in applies only to claude.ai sign-ins). Start a new chat to get fast mode back. To check the state, use **Fast Opus: Show Status**.
 
 Claude Code itself decides which requests get `speed: "fast"`. Opus 5.5 gets it; models without fast mode (for example Sonnet) do not. Claude Code also handles fast-mode cooldown and fallback on its own.
 
