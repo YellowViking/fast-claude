@@ -37,7 +37,6 @@ function isolateProcessEnv(): void {
 function seedUserSettings(userDataDir: string, mockUrl: string): void {
   const settings = {
     'fastOpus.baseUrl': mockUrl,
-    'fastOpus.legacyWarnings': false,
     // Setting ids verified in VS Code 1.150's workbench.desktop.main.js.
     'chat.agentHost.claudeAgent.enabled': false,
     'chat.agentHost.codexAgent.enabled': false,

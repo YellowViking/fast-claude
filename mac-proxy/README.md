@@ -64,6 +64,3 @@ If every Claude request fails with a connection error, the proxy is down:
 - `effort-bench.py`: Opus 5.5 fast across effort levels.
 - `bench-models.py [budget_usd] [runs]`: Opus 5.5 vs Fable 5.2, standard vs fast, and both in fast mode
   across effort levels.
-
-Note for the Fast Claude extension: its legacy check flags a loopback `ANTHROPIC_BASE_URL` and extra picker
-rows as leftovers. On a machine that uses this setup, that warning is expected.

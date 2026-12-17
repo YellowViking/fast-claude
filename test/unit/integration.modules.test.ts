@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as path from 'node:path';
 import { createFastOpusApi } from '../../src/api';
-import { PROVIDER_SETTING_KEYS, baseUrlProblem, normalizeBaseUrl, readClaudeAgentFastMode, readLegacyWarnings, readProviderConfig, type ConfigReader } from '../../src/config';
+import { PROVIDER_SETTING_KEYS, baseUrlProblem, normalizeBaseUrl, readClaudeAgentFastMode, readProviderConfig, type ConfigReader } from '../../src/config';
 import { CostTracker, dayKey, parseCostState, type CostStore } from '../../src/costTracker';
 import { userDataPathFromGlobalStorage } from '../../src/hostPaths';
 import { estimateCostUsd } from '../../src/provider/pricing';
@@ -41,7 +41,6 @@ describe('config', () => {
   it('returns the provider defaults for empty settings', () => {
     assert.deepEqual(readProviderConfig(reader({})), DEFAULT_PROVIDER_CONFIG);
     assert.equal(readClaudeAgentFastMode(reader({})), true);
-    assert.equal(readLegacyWarnings(reader({})), true);
   });
 
   it('reads valid values and rejects or clamps invalid ones', () => {

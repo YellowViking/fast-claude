@@ -25,8 +25,6 @@ Fast Claude avoids all of this:
 - **Copilot.** The provider is an ordinary `vscode.lm` provider that owns its requests end to end. It sets `speed` only for its own fast model and implements its own fallback policy. It always passes the base URL explicitly, so an inherited `ANTHROPIC_BASE_URL` cannot capture its traffic.
 - **Claude agent.** The shim does not touch traffic at all. It only flips Claude Code's official fast-mode opt-in. Claude Code then applies its own per-model capability check, cooldown and fallback. Nothing runs in the request path, and Copilot-routed sessions are passed through unchanged.
 
-`src/legacy.ts` detects leftovers of such setups (read-only) and reports how to remove them.
-
 ## Part A: Copilot language model provider (`src/provider/`)
 
 Everything except `vscodeProvider.ts` is VS Code-free (conversion, request building, stream translation, fallback state machine), so it runs under plain Node in unit tests. VS Code part classes reach the core through a small `PartFactory` interface.
@@ -243,7 +241,7 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
   3. Creates the shim manager. In `ExtensionMode.Test` the manager gets a home under the extension's global storage and an in-memory env var store, so extension tests never touch the real user environment or `%LOCALAPPDATA%\fast-opus`.
   4. Creates the status bar item and registers the commands.
   5. Returns the exported API.
-- **Background upkeep** runs after activation. When the shim state is `active`, `pending-restart` or `error`, the extension calls `ensureUpToDate` with an AbortSignal tied to deactivation plus a 30-minute timeout. Afterwards it applies `fastOpus.claudeAgent.fastMode`, and does so again whenever the setting changes (but not after *Disable*: the setting must not switch a disabled shim back on). Then it runs the one-time legacy check.
+- **Background upkeep** runs after activation. When the shim state is `active`, `pending-restart` or `error`, the extension calls `ensureUpToDate` with an AbortSignal tied to deactivation plus a 30-minute timeout. Afterwards it applies `fastOpus.claudeAgent.fastMode`, and does so again whenever the setting changes (but not after *Disable*: the setting must not switch a disabled shim back on).
 - **Settings** (`contributes.configuration`, `config.ts`): all `application`-scoped, so a workspace cannot raise cost guards or redirect the API key. Values are validated (enums, integer ranges, base URL) before they reach the API. `capabilities.untrustedWorkspaces.supported: true` (no workspace input is used) and `capabilities.agentsWindow.supported: true` (VS Code 1.150 does not load an extension with `main` in the Agents window otherwise).
 - **Activation.** `contributes.languageModelChatProviders` generates the provider activation event. `onStartupFinished` is kept too, for the status bar and shim upkeep.
 - **Status bar** (`statusBar.ts`, `statusText.ts`): `$(zap) Fast Claude`, with a markdown tooltip of both halves. It has a warning background during a cooldown or `standard-only`, and while the shim is in `error`, `pending-restart` or `disabled-pending-restart`. Clicking it opens **Show Status**. Window focus re-reads the shim status at most every 30 s, since `shim.log` is written by the agent host in another process.
@@ -253,15 +251,14 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
   - Claude agent and Claude Code usage comes from Claude Code's session logs (`<config dir>/projects/**/*.jsonl`). Only `assistant` lines with `usage.speed: "fast"` count. A line's `entrypoint` starting with `sdk-` marks the Claude agent. The shared state keeps a byte offset per log, so only appended lines are read and a request is counted once across windows. A message is logged once per content block, so the last few message ids per log are remembered too.
   - A log without a stored offset (new, resumed or rewritten) only counts lines newer than the last scan, so history from before the counting started, or before a reset, is never added.
   - A scan runs at activation, on window focus, every 60 s while a window is focused, and when Show Status opens.
-- **Commands** (`commands.ts`): Set/Clear API key (secret storage; a key not starting with `sk-ant-` gets a warning but can still be saved), Show Status (a quick pick with actions), Enable/Disable/Repair for the Claude agent, Test Fast Mode, Benchmark, Reset Estimated Cost, Show Log, Show Legacy Setup Report. Repair runs only while the shim is installed (it offers Enable otherwise), and mentions a restart only when a fresh SDK copy was put in place.
-- **Legacy detection** (`legacy.ts` core, `legacyUi.ts` UI) is read-only. It looks for the extensions `local.opus-fast-lm` and `local.claude-fast-mode`. In Claude Code's user settings (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`; comments and trailing commas are tolerated) it looks for `env.CLAUDE_CODE_EXTRA_BODY` with `speed`, `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` remapped to Opus, a loopback `env.ANTHROPIC_BASE_URL`, `fast/` rows in `modelPicker`, and `env.CLAUDE_CODE_SKIP_FAST_MODE*` keys (info only). Findings name keys, never secret values. A one-time notification (keyed by a findings signature in `globalState`) offers a markdown report with manual cleanup steps. Fast Claude never modifies those files.
+- **Commands** (`commands.ts`): Set/Clear API key (secret storage; a key not starting with `sk-ant-` gets a warning but can still be saved), Show Status (a quick pick with actions), Enable/Disable/Repair for the Claude agent, Test Fast Mode, Benchmark, Reset Estimated Cost, Show Log. Repair runs only while the shim is installed (it offers Enable otherwise), and mentions a restart only when a fresh SDK copy was put in place.
 - **Exported API** (`api.ts`): `{ apiVersion: 1, vendor, modelIds, agentSdkFastOptions(): { settings: { fastMode: true } }, getStatus(): Promise<{ copilot: SpeedState; claudeAgent: ShimStatus }> }`.
 
 ## Module map
 
 | File | Purpose |
 | --- | --- |
-| `src/extension.ts` | Entry point: wires provider, shim manager, status bar, commands, legacy check; background shim upkeep; test-mode isolation. |
+| `src/extension.ts` | Entry point: wires provider, shim manager, status bar, commands; background shim upkeep; test-mode isolation. |
 | `src/commands.ts` | Command handlers and the Show Status quick pick. |
 | `src/config.ts` | Reads and validates `fastOpus.*` settings (VS Code-free). |
 | `src/api.ts` | The API returned from `activate()`. |
@@ -270,8 +267,6 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 | `src/costTracker.ts` | Estimated-cost totals per source and day; validation of the stored state (VS Code-free). |
 | `src/costStoreFile.ts` | The cost state as a JSON file under a cross-process lock. |
 | `src/claudeUsage.ts` | Reads fast-mode token usage from Claude Code's session logs (read-only). |
-| `src/legacy.ts` | Read-only detection of earlier fast-mode setups, JSONC parsing, report rendering (VS Code-free). |
-| `src/legacyUi.ts` | One-time legacy notification and markdown report. |
 | `src/hostPaths.ts` | Derives the VS Code user data dir from the global storage path. |
 | `src/log.ts` | `Logger` interface, console and memory loggers, `describeError`. |
 | `src/outputLog.ts` | Logger backed by the LogOutputChannel; redacts every line. |
@@ -332,7 +327,6 @@ Compiled by `tsc` to `out/test/unit` and run with `node --test`.
 - `shimGenerated.test.ts` and `shimDynamic.test.ts` generate shims against a fake SDK in a temp dir, import them, and check fastMode injection for every `settings` form, pass-through of other exports, live toggling, fail-safe pass-through, Copilot-routed sessions, log rotation, `prewarm`, and per-installation SDK selection.
 - `shimManager.test.ts` uses an injected env var and process env. It covers the state machine, the foreign-override refusal, store population (hard links from a fake VS Code cache, marker match and mismatch, download through an injected `fetch` serving a generated tgz, SHA-256 failure), GC, lock races, the install registry, and fastMode during long operations.
 - `shimSupport.test.ts` covers the Windows env var setter (injected `execFile`), manual instructions, the uninstall hook, the SDK target and product helpers.
-- `legacy.test.ts` covers JSONC parsing, findings (with secret-bearing fixtures in `test/fixtures/legacy/` that must never leak into reports) and report rendering.
 - `integration.modules.test.ts` covers config validation, redaction, the exported API, status wording and host paths.
 
 ### Real SDK integration (`test/integration/`, `npm run test:sdk`)
@@ -374,6 +368,6 @@ Keep these when changing the code:
 
 - Never write VS Code's own SDK cache (`<userData>/agent-host/sdk-cache`). Only read it and hard-link from it.
 - Never replace a foreign `VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT`, and only unset it when it points at the Fast Claude shim root.
-- Never modify Claude Code's settings files. Legacy detection is read-only.
+- Never modify Claude Code's settings files or session logs.
 - Never log or persist secrets. Redaction in `redact.ts` is a safety net, not a license.
 - Tests stay hermetic: temp dirs for every path, an injected env var setter, isolated `HOME`/`USERPROFILE`/`CLAUDE_CONFIG_DIR` for a real CLI, mock upstreams, dummy keys, no billed calls.

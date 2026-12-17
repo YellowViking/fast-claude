@@ -2,14 +2,15 @@
 // Claude agent, the Claude Code extension and the CLI all write them. Only usage numbers are read, and
 // the logs are never changed. No `vscode` import.
 import { createReadStream, promises as fsp } from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { addCostEntry, type CostEntry, type CostSource, type CostTracker, type LogCursor, type LogScanState } from './costTracker';
-import { defaultClaudeSettingsPath } from './legacy';
 import { priceUsage } from './provider/pricing';
 
-/** Next to Claude Code's user settings: $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects. */
+/** $CLAUDE_CONFIG_DIR/projects when that is set, else ~/.claude/projects. */
 export function defaultClaudeProjectsDir(): string {
-  return path.join(path.dirname(defaultClaudeSettingsPath()), 'projects');
+  const configDir = process.env.CLAUDE_CONFIG_DIR?.trim();
+  return path.join(configDir ? configDir : path.join(os.homedir(), '.claude'), 'projects');
 }
 
 export interface LoggedUsage {

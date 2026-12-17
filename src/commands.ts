@@ -3,7 +3,6 @@ import * as vscode from 'vscode';
 import { CONFIG_SECTION, SETTINGS, readClaudeAgentFastMode, readProviderConfig } from './config';
 import type { CostTracker } from './costTracker';
 import { describeError, type Logger } from './log';
-import { showLegacyReport } from './legacyUi';
 import type { BenchmarkResult, ProviderHandle } from './provider';
 import { DEFAULT_BASE_URL } from './provider/types';
 import { redactSecrets } from './redact';
@@ -29,7 +28,6 @@ export const COMMANDS = {
   benchmark: 'fastOpus.benchmark',
   resetCost: 'fastOpus.resetCost',
   showLog: 'fastOpus.showLog',
-  showLegacyReport: 'fastOpus.showLegacyReport',
 } as const;
 
 export const API_KEY_SECRET = 'fastOpus.anthropicApiKey';
@@ -71,7 +69,6 @@ export function registerCommands(host: CommandHost): vscode.Disposable[] {
     run(COMMANDS.benchmark, () => benchmark(host)),
     run(COMMANDS.resetCost, () => resetCost(host)),
     run(COMMANDS.showLog, async () => host.channel.show()),
-    run(COMMANDS.showLegacyReport, () => showLegacyReport(host.log)),
   ];
 }
 
@@ -394,7 +391,6 @@ async function showStatus(host: CommandHost): Promise<void> {
 
   items.push(separator('More'));
   items.push({ label: '$(output) Show Log', action: exec(COMMANDS.showLog) });
-  items.push({ label: '$(info) Show Legacy Setup Report', action: exec(COMMANDS.showLegacyReport) });
   items.push({ label: '$(gear) Open Settings', action: () => vscode.commands.executeCommand('workbench.action.openSettings', '@ext:local.fast-opus') });
 
   const picked = await vscode.window.showQuickPick(items, { title: 'Fast Claude', placeHolder: 'Status and actions', matchOnDescription: true });

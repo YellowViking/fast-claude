@@ -1,5 +1,5 @@
-// Fast Claude entry point: wires the Copilot provider, the Claude agent shim manager, the status bar,
-// legacy-setup detection and commands, and returns the public API.
+// Fast Claude entry point: wires the Copilot provider, the Claude agent shim manager, the status bar
+// and commands, and returns the public API.
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { createFastOpusApi, type FastOpusApi } from './api';
@@ -10,14 +10,12 @@ import {
   SETTINGS,
   baseUrlProblem,
   readClaudeAgentFastMode,
-  readLegacyWarnings,
   readProviderConfig,
 } from './config';
 import { countClaudeUsage, defaultClaudeProjectsDir } from './claudeUsage';
 import { createFileCostStore } from './costStoreFile';
 import { CostTracker } from './costTracker';
 import { describeError, type Logger } from './log';
-import { notifyLegacyOnce } from './legacyUi';
 import { createOutputLogger } from './outputLog';
 import { registerFastOpusProvider, type ProviderHandle } from './provider';
 import { ClaudeAgentShimManager, defaultFastOpusHome, type ShimStatus, type UserEnvVar } from './shim';
@@ -156,11 +154,6 @@ class FastOpusController implements CommandHost, vscode.Disposable {
     } catch (err) {
       if (this.lifetime.signal.aborted) return;
       this.log.error('Claude agent shim upkeep failed', err);
-    }
-    try {
-      if (readLegacyWarnings(vscode.workspace.getConfiguration(CONFIG_SECTION))) await notifyLegacyOnce(this.context, this.log);
-    } catch (err) {
-      this.log.warn(`Legacy setup check failed: ${describeError(err)}`);
     }
   }
 

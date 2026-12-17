@@ -1,8 +1,0 @@
-{
-  "env": {
-    "CLAUDE_CODE_EXTRA_BODY": { "speed": "fast" },
-    "ANTHROPIC_BASE_URL": "http://localhost:9999",
-    "ANTHROPIC_SMALL_FAST_MODEL": "sk-ant-api03-FIXTURE-SECRET-opus"
-  },
-  "modelPicker": ["fast/claude-opus-5-5"]
-}

@@ -15,7 +15,6 @@ export const SETTINGS = {
   refusalFallback: 'refusalFallback',
   baseUrl: 'baseUrl',
   claudeAgentFastMode: 'claudeAgent.fastMode',
-  legacyWarnings: 'legacyWarnings',
 } as const;
 
 /** Settings that change what the provider sends; a change must trigger `ProviderHandle.refresh()`. */
@@ -101,8 +100,4 @@ export function readProviderConfig(reader: ConfigReader): ProviderConfig {
 
 export function readClaudeAgentFastMode(reader: ConfigReader): boolean {
   return readBoolean(reader, SETTINGS.claudeAgentFastMode, true);
-}
-
-export function readLegacyWarnings(reader: ConfigReader): boolean {
-  return readBoolean(reader, SETTINGS.legacyWarnings, true);
 }

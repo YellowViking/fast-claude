@@ -134,20 +134,6 @@ A second status bar item right next to **$(zap) Fast Claude** shows today's esti
 - **Timing.** Claude agent and Claude Code usage shows up within about a minute while a VS Code window is focused, and when a window gets focus. Usage logged before Fast Claude first counted, or before a reset, is not included.
 - **Limits.** It is an estimate, and your Anthropic invoice is authoritative. Claude Code requests are priced at API list prices even when a claude.ai subscription pays for them. Discounts, data-residency surcharges and web search fees are not included.
 
-## Leftovers from earlier setups
-
-When VS Code starts, Fast Claude looks for leftovers from earlier fast-mode experiments and warns once if it finds any:
-
-- the older extensions `local.opus-fast-lm` and `local.claude-fast-mode`, which register duplicate "(Fast)" models or proxies
-- these entries in Claude Code's user settings (`~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR` when that is set):
-  - `env.CLAUDE_CODE_EXTRA_BODY` with `speed`, which makes every Claude Code request fast and breaks models without fast mode
-  - Sonnet, Haiku or small-fast models remapped to Opus
-  - `env.ANTHROPIC_BASE_URL` pointing at a loopback proxy
-  - `fast/` rows in `modelPicker`
-  - `env.CLAUDE_CODE_SKIP_FAST_MODE_*` keys (a note only: they switch off Claude Code's own fast-mode checks and are not needed)
-
-**Fast Claude: Show Legacy Setup Report** lists what was found and how to clean it up. Fast Claude only reads these files and never changes them. The report names settings keys but never shows secret values. Turn the check off with `fastOpus.legacyWarnings`.
-
 ## Commands
 
 All commands are in the *Fast Claude* category.
@@ -163,7 +149,6 @@ All commands are in the *Fast Claude* category.
 | Disable Fast Mode for Claude Agent | Turns it off for new sessions and removes the environment variable. |
 | Repair Claude Agent Shim | Re-verifies the SDK copy and regenerates the shim. |
 | Show Log | The *Fast Claude* output channel. Secrets are redacted. |
-| Show Legacy Setup Report | The leftovers report. |
 
 ## Settings
 
@@ -178,7 +163,6 @@ All commands are in the *Fast Claude* category.
 | `fastOpus.refusalFallback` | `true` | Server-side refusal fallback (`fallbacks: "default"`). |
 | `fastOpus.baseUrl` | `""` | API base URL for the Copilot models. |
 | `fastOpus.claudeAgent.fastMode` | `true` | Switch for the Claude agent shim (new sessions). |
-| `fastOpus.legacyWarnings` | `true` | Warn once about earlier fast-mode setups. |
 
 All settings are application-scoped: they apply to every window, and a workspace's `.vscode/settings.json` cannot change them (for example raise the input budget or the effort). For the same reason Fast Claude also runs in untrusted workspaces (Restricted Mode).
 
@@ -213,7 +197,7 @@ npm run test:all     # all of the above
 npm run package      # builds fast-opus-<version>.vsix
 ```
 
-- **Unit tests** run the real `@anthropic-ai/sdk` against a local mock SSE server with dummy keys. They cover request building, streaming, fallbacks and retries, the generated shim (both variants), the shim manager (with an injected environment variable setter, so the real user environment is never written), the store lock, legacy detection and settings validation.
+- **Unit tests** run the real `@anthropic-ai/sdk` against a local mock SSE server with dummy keys. They cover request building, streaming, fallbacks and retries, the generated shim (both variants), the shim manager (with an injected environment variable setter, so the real user environment is never written), the store lock and settings validation.
 - **`test:sdk`** needs VS Code's Claude SDK cache (`%APPDATA%\Code\agent-host\sdk-cache\claude\<version>\<target>`, created once VS Code's built-in Claude agent has been used) and skips without it. It hard-links that cache into a temp store and runs Claude Code fully isolated (temp `HOME`, `USERPROFILE` and `CLAUDE_CONFIG_DIR`, dummy key, mock base URL), in native and in Copilot-routed session shape.
 - **`test:vscode`** expects VS Code at the default install path, `C:\Program Files\Microsoft VS Code\Code.exe`. Set `FAST_OPUS_TEST_CODE_EXE` to the path of another `Code.exe` (or VS Code executable) to test against a different install. It starts that VS Code with a temp user-data dir and extensions dir and all other extensions disabled, so your own VS Code profile is not touched. The user settings point `fastOpus.baseUrl` at the mock server and turn off the built-in Claude and Codex agents. The environment is built from an allowlist with a dummy `ANTHROPIC_API_KEY`, so real credentials never reach it. In test mode the extension keeps its shim files under its global storage and uses an in-memory environment variable store. *Enable Fast Mode for Claude Agent* is deliberately not run there.
 - No test makes billed API calls.

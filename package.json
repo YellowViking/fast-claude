@@ -90,11 +90,6 @@
         "command": "fastOpus.showLog",
         "title": "Show Log",
         "category": "Fast Claude"
-      },
-      {
-        "command": "fastOpus.showLegacyReport",
-        "title": "Show Legacy Setup Report",
-        "category": "Fast Claude"
       }
     ],
     "configuration": {
@@ -173,12 +168,6 @@
           "default": true,
           "scope": "application",
           "markdownDescription": "Fast mode for VS Code's built-in Claude agent, once enabled with **Fast Claude: Enable Fast Mode for Claude Agent**. Toggling this applies to Claude agent sessions started afterwards, without a restart; a chat that is already open keeps its mode until you start a new chat."
-        },
-        "fastOpus.legacyWarnings": {
-          "type": "boolean",
-          "default": true,
-          "scope": "application",
-          "markdownDescription": "Warn once about leftovers from earlier fast-mode setups (duplicate model extensions, local proxies, fast-mode hacks in `~/.claude/settings.json`). Fast Claude only reads these, never changes them."
         }
       }
     }
