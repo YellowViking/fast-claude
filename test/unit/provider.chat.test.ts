@@ -53,6 +53,7 @@ beforeEach(() => {
 
 interface TurnOptions {
   model?: ModelKind;
+  apiModel?: string;
   config?: Partial<ProviderConfig>;
   messages?: MessageLike[];
   tools?: ToolLike[];
@@ -74,6 +75,7 @@ async function turn(opts: TurnOptions = {}): Promise<{ outcome: ChatTurnOutcome;
   const outcome = await runChatTurn(
     { client, speedState, log, refusalFallback, sleep: async (ms) => void sleeps.push(ms) },
     {
+      apiModel: opts.apiModel,
       model: opts.model ?? 'fast',
       prepared,
       config,
@@ -101,7 +103,7 @@ describe('provider request fields', () => {
     const b = req.body;
     assert.equal(b.model, 'claude-opus-5-5');
     assert.equal(b.speed, 'fast');
-    assert.equal(b.max_tokens, 64_000);
+    assert.equal(b.max_tokens, 128_000);
     assert.equal(b.stream, true);
     assert.deepEqual(b.thinking, { type: 'adaptive', display: 'summarized' });
     assert.deepEqual(b.output_config, { effort: 'xhigh' });
@@ -111,6 +113,21 @@ describe('provider request fields', () => {
     for (const k of ['temperature', 'top_p', 'top_k', 'tools', 'tool_choice', 'system']) assert.ok(!(k in b), `unexpected ${k}`);
     assert.ok(!Object.keys(b).some((k) => k.startsWith('_')));
     assert.equal(textOf(parts), 'Hello from mock');
+  });
+
+  it('Fable fast sends its own model id with speed fast and is not flagged as a refusal fallback', async () => {
+    mock.enqueue(sse({ model: 'claude-fable-5-2', blocks: [{ type: 'text', text: 'Hi from Fable' }] }));
+    const { outcome, parts } = await turn({ apiModel: 'claude-fable-5-2' });
+    assert.equal(outcome.kind, 'done');
+    const b = bodyAt(0);
+    assert.equal(b.model, 'claude-fable-5-2');
+    assert.equal(b.speed, 'fast');
+    if (outcome.kind === 'done') {
+      assert.equal(outcome.turn.fallbackModel, undefined);
+      assert.equal(outcome.info.requestedModel, 'claude-fable-5-2');
+      assert.ok(Math.abs((outcome.info.costUsd ?? 0) - (100 * 16 + 42 * 80) / 1e6) < 1e-12);
+    }
+    assert.equal(textOf(parts), 'Hi from Fable');
   });
 
   it('standard model omits speed; refusalFallback off uses the plain endpoint; showThinking off sends display omitted', async () => {
@@ -183,6 +200,10 @@ describe('provider streaming', () => {
     assert.equal(outcome.kind === 'done' && outcome.info.observedSpeed, 'fast');
     assert.equal(outcome.kind === 'done' && outcome.info.requestedSpeed, 'fast');
     assert.equal(outcome.kind === 'done' && outcome.info.outputTokens, 7);
+    assert.equal(outcome.kind === 'done' && outcome.info.inputTokens, 100);
+    // Opus 5.5 fast: 10 uncached and 90 cache-read input tokens, 7 output tokens.
+    const expected = (10 * 8 + 90 * 8 * 0.05 + 7 * 40) / 1e6;
+    assert.ok(outcome.kind === 'done' && Math.abs((outcome.info.costUsd ?? 0) - expected) < 1e-12);
   });
 
   it('skips thinking when the runtime has no thinking part class', async () => {
@@ -287,6 +308,8 @@ describe('provider stop reasons', () => {
     assert.ok(outcome.kind === 'done');
     assert.equal(outcome.turn.fallbackModel, 'claude-opus-4-8');
     assert.equal(outcome.info.model, 'claude-opus-4-8');
+    // Priced as the model that answered: 100 input and 42 output tokens at Opus 4.8 standard prices.
+    assert.ok(Math.abs((outcome.info.costUsd ?? 0) - (100 * 5 + 42 * 25) / 1e6) < 1e-12);
   });
 
   it('usage.iterations with a fallback_message entry also marks a fallback-served turn', async () => {
@@ -595,6 +618,7 @@ describe('provider cancellation and credentials', () => {
     assert.equal(r.observedSpeed, 'fast');
     assert.equal(r.outputTokens, 3);
     assert.equal(r.text, 'OK');
+    assert.deepEqual({ ...r.cost, costUsd: r.cost.costUsd?.toFixed(6) }, { costUsd: '0.000920', inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 3 });
     const b = bodyAt(0);
     assert.equal(b.speed, 'fast');
     assert.equal(b.max_tokens, 64);
@@ -619,6 +643,8 @@ describe('provider cancellation and credentials', () => {
     assert.equal(r.fast.observedSpeed, 'fast');
     assert.equal(r.standard.observedSpeed, 'standard');
     assert.equal(r.fast.outputTokens, 400);
+    assert.equal(r.fast.cost.costUsd?.toFixed(4), '0.0168', 'fast prices');
+    assert.equal(r.standard.cost.costUsd?.toFixed(4), '0.0084', 'standard prices');
     assert.ok(r.standard.generationMs > r.fast.generationMs, JSON.stringify(r));
     assert.ok(r.speedup !== undefined && r.speedup > 1, JSON.stringify(r));
   });

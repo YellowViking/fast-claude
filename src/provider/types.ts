@@ -1,12 +1,31 @@
 // VS Code-free types and constants shared by the provider modules.
 
 export const FAST_OPUS_VENDOR = 'fast-opus';
-export const MODEL_IDS: { fast: 'claude-opus-5-5-fast'; standard: 'claude-opus-5-5-standard' } = {
+export const MODEL_IDS: {
+  fast: 'claude-opus-5-5-fast';
+  standard: 'claude-opus-5-5-standard';
+  fableFast: 'claude-fable-5-2-fast';
+  fableStandard: 'claude-fable-5-2-standard';
+  fastLong: 'claude-opus-5-5-fast-long';
+  standardLong: 'claude-opus-5-5-standard-long';
+  fableFastLong: 'claude-fable-5-2-fast-long';
+  fableStandardLong: 'claude-fable-5-2-standard-long';
+} = {
   fast: 'claude-opus-5-5-fast',
   standard: 'claude-opus-5-5-standard',
+  fableFast: 'claude-fable-5-2-fast',
+  fableStandard: 'claude-fable-5-2-standard',
+  fastLong: 'claude-opus-5-5-fast-long',
+  standardLong: 'claude-opus-5-5-standard-long',
+  fableFastLong: 'claude-fable-5-2-fast-long',
+  fableStandardLong: 'claude-fable-5-2-standard-long',
 };
-/** The model id sent to the Messages API for both picker entries. */
+/** Context budget of the regular picker entries; the "-long" entries advertise maxInputTokens instead. */
+export const BASE_CONTEXT_TOKENS = 400_000;
+/** The model id sent to the Messages API for the Opus picker entries. */
 export const API_MODEL = 'claude-opus-5-5';
+/** The model id sent to the Messages API for the Fable picker entries. */
+export const FABLE_API_MODEL = 'claude-fable-5-2';
 export const DEFAULT_BASE_URL = 'https://api.anthropic.com';
 export const REFUSAL_FALLBACK_BETA = 'server-side-fallback-2026-07-01';
 export const SET_KEY_HINT = 'Run "Fast Opus: Set Anthropic API Key"';
@@ -14,7 +33,7 @@ export const SET_KEY_HINT = 'Run "Fast Opus: Set Anthropic API Key"';
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type Effort = (typeof EFFORTS)[number];
 export type Speed = 'fast' | 'standard';
-export type ModelKind = keyof typeof MODEL_IDS;
+export type ModelKind = 'fast' | 'standard';
 
 export function isEffort(value: unknown): value is Effort {
   return typeof value === 'string' && (EFFORTS as readonly string[]).includes(value);
@@ -22,13 +41,13 @@ export function isEffort(value: unknown): value is Effort {
 
 export interface ProviderConfig {
   effort: Effort;
-  /** Advertised to VS Code; Copilot fills prompts up to this budget, so it doubles as a cost guard. */
+  /** Advertised by the "-long" models (regular ones cap at BASE_CONTEXT_TOKENS); doubles as a cost guard. */
   maxInputTokens: number;
   /** max_tokens per request. Requests always stream. */
   maxOutputTokens: number;
   /** thinking.display 'summarized' (true) or 'omitted' (false). */
   showThinking: boolean;
-  /** Also register "Claude Opus 5.5 (Standard)". */
+  /** Also register "Claude Opus 5.5 (Standard)" and "Claude Fable 5.2 (Standard)". */
   showStandardModel: boolean;
   /** Retry once at standard speed on a fast-mode 429/529 or speed-unsupported 400, before any output. */
   fallbackToStandard: boolean;
@@ -40,8 +59,8 @@ export interface ProviderConfig {
 
 export const DEFAULT_PROVIDER_CONFIG: ProviderConfig = {
   effort: 'high',
-  maxInputTokens: 200_000,
-  maxOutputTokens: 64_000,
+  maxInputTokens: 1_000_000,
+  maxOutputTokens: 128_000,
   showThinking: true,
   showStandardModel: false,
   fallbackToStandard: true,
@@ -66,12 +85,20 @@ export type SpeedState =
 
 export interface LastRequestInfo {
   at: number;
-  /** The model that produced the reply (differs from claude-opus-5-5 after a refusal fallback). */
+  /** The model that produced the reply (differs from requestedModel after a refusal fallback). */
   model: string;
+  /** The API model the request asked for; claude-opus-5-5 when absent. */
+  requestedModel?: string;
   requestedSpeed: Speed;
   observedSpeed: string | null;
+  /** All prompt tokens: uncached, cache writes and cache reads. */
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   outputTokens?: number;
   tokensPerSecond?: number;
+  /** Estimated cost in USD; absent when the answering model's price is unknown. */
+  costUsd?: number;
 }
 
 /** Errors the provider raises on purpose. `code` lets the VS Code adapter pick a LanguageModelError kind. */

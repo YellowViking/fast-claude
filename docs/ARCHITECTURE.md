@@ -247,7 +247,13 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 - **Settings** (`contributes.configuration`, `config.ts`): all `application`-scoped, so a workspace cannot raise cost guards or redirect the API key. Values are validated (enums, integer ranges, base URL) before they reach the API. `capabilities.untrustedWorkspaces.supported: true` (no workspace input is used) and `capabilities.agentsWindow.supported: true` (VS Code 1.150 does not load an extension with `main` in the Agents window otherwise).
 - **Activation.** `contributes.languageModelChatProviders` generates the provider activation event. `onStartupFinished` is kept too, for the status bar and shim upkeep.
 - **Status bar** (`statusBar.ts`, `statusText.ts`): `$(zap) Fast Opus`, with a markdown tooltip of both halves. It has a warning background during a cooldown or `standard-only`, and while the shim is in `error`, `pending-restart` or `disabled-pending-restart`. Clicking it opens **Show Status**. Window focus re-reads the shim status at most every 30 s, since `shim.log` is written by the agent host in another process.
-- **Commands** (`commands.ts`): Set/Clear API key (secret storage; a key not starting with `sk-ant-` gets a warning but can still be saved), Show Status (a quick pick with actions), Enable/Disable/Repair for the Claude agent, Test Fast Mode, Benchmark, Show Log, Show Legacy Setup Report. Repair runs only while the shim is installed (it offers Enable otherwise), and mentions a restart only when a fresh SDK copy was put in place.
+- **Estimated cost** (`costTracker.ts`, `costStoreFile.ts`, `claudeUsage.ts`, `provider/pricing.ts`): a second status bar item shows today's estimated cost.
+  - Totals per source and local day live in `<home>/cost.json`, shared by all windows. Every change is a read-modify-write under a directory lock (`shim/lock.ts`), and each window keeps a copy for synchronous reads.
+  - Copilot Chat requests and the billed probes are recorded from the usage the API reports.
+  - Claude agent and Claude Code usage comes from Claude Code's session logs (`<config dir>/projects/**/*.jsonl`). Only `assistant` lines with `usage.speed: "fast"` count. A line's `entrypoint` starting with `sdk-` marks the Claude agent. The shared state keeps a byte offset per log, so only appended lines are read and a request is counted once across windows. A message is logged once per content block, so the last few message ids per log are remembered too.
+  - A log without a stored offset (new, resumed or rewritten) only counts lines newer than the last scan, so history from before the counting started, or before a reset, is never added.
+  - A scan runs at activation, on window focus, every 60 s while a window is focused, and when Show Status opens.
+- **Commands** (`commands.ts`): Set/Clear API key (secret storage; a key not starting with `sk-ant-` gets a warning but can still be saved), Show Status (a quick pick with actions), Enable/Disable/Repair for the Claude agent, Test Fast Mode, Benchmark, Reset Estimated Cost, Show Log, Show Legacy Setup Report. Repair runs only while the shim is installed (it offers Enable otherwise), and mentions a restart only when a fresh SDK copy was put in place.
 - **Legacy detection** (`legacy.ts` core, `legacyUi.ts` UI) is read-only. It looks for the extensions `local.opus-fast-lm` and `local.claude-fast-mode`. In Claude Code's user settings (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`; comments and trailing commas are tolerated) it looks for `env.CLAUDE_CODE_EXTRA_BODY` with `speed`, `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` remapped to Opus, a loopback `env.ANTHROPIC_BASE_URL`, `fast/` rows in `modelPicker`, and `env.CLAUDE_CODE_SKIP_FAST_MODE*` keys (info only). Findings name keys, never secret values. A one-time notification (keyed by a findings signature in `globalState`) offers a markdown report with manual cleanup steps. Fast Opus never modifies those files.
 - **Exported API** (`api.ts`): `{ apiVersion: 1, vendor, modelIds, agentSdkFastOptions(): { settings: { fastMode: true } }, getStatus(): Promise<{ copilot: SpeedState; claudeAgent: ShimStatus }> }`.
 
@@ -259,8 +265,11 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 | `src/commands.ts` | Command handlers and the Show Status quick pick. |
 | `src/config.ts` | Reads and validates `fastOpus.*` settings (VS Code-free). |
 | `src/api.ts` | The API returned from `activate()`. |
-| `src/statusBar.ts` | The status bar item. |
-| `src/statusText.ts` | Status wording shared by the tooltip and the status view (VS Code-free). |
+| `src/statusBar.ts` | The status bar item and the estimated-cost item. |
+| `src/statusText.ts` | Status and cost wording shared by the tooltips and the status view (VS Code-free). |
+| `src/costTracker.ts` | Estimated-cost totals per source and day; validation of the stored state (VS Code-free). |
+| `src/costStoreFile.ts` | The cost state as a JSON file under a cross-process lock. |
+| `src/claudeUsage.ts` | Reads fast-mode token usage from Claude Code's session logs (read-only). |
 | `src/legacy.ts` | Read-only detection of earlier fast-mode setups, JSONC parsing, report rendering (VS Code-free). |
 | `src/legacyUi.ts` | One-time legacy notification and markdown report. |
 | `src/hostPaths.ts` | Derives the VS Code user data dir from the global storage path. |
@@ -281,6 +290,7 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 | `src/provider/fastState.ts` | Error classification and the sticky speed state machine. |
 | `src/provider/tokenCount.ts` | Local token estimate. |
 | `src/provider/probe.ts` | Test Fast Mode and Benchmark requests. |
+| `src/provider/pricing.ts` | List prices and the cost of one request's token usage. |
 | `src/shim/index.ts` | Public surface of the shim. |
 | `src/shim/shimManager.ts` | `ClaudeAgentShimManager`: states, enable/disable/repair/upkeep, GC. |
 | `src/shim/shimFiles.ts` | Generated `sdk.mjs` (both variants), `package.json`, config, install registry, activity log parsing. |

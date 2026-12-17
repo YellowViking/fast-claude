@@ -13,11 +13,14 @@ import {
   readLegacyWarnings,
   readProviderConfig,
 } from './config';
+import { countClaudeUsage, defaultClaudeProjectsDir } from './claudeUsage';
+import { createFileCostStore } from './costStoreFile';
+import { CostTracker } from './costTracker';
 import { describeError, type Logger } from './log';
 import { notifyLegacyOnce } from './legacyUi';
 import { createOutputLogger } from './outputLog';
 import { registerFastOpusProvider, type ProviderHandle } from './provider';
-import { ClaudeAgentShimManager, type ShimStatus, type UserEnvVar } from './shim';
+import { ClaudeAgentShimManager, defaultFastOpusHome, type ShimStatus, type UserEnvVar } from './shim';
 import { FastOpusStatusBar } from './statusBar';
 import { userDataPathFromGlobalStorage } from './hostPaths';
 
@@ -43,9 +46,12 @@ function createMemoryUserEnvVar(): UserEnvVar {
 const BACKGROUND_UPKEEP_TIMEOUT_MS = 30 * 60_000;
 /** Window focus re-reads the shim status (shim.log, env var) at most this often. */
 const FOCUS_REFRESH_MS = 30_000;
+/** A focused window looks for new usage in Claude Code's session logs this often. */
+const COST_SCAN_MS = 60_000;
 
 class FastOpusController implements CommandHost, vscode.Disposable {
   readonly provider: ProviderHandle;
+  readonly cost: CostTracker;
   readonly shim: ClaudeAgentShimManager;
   private readonly statusBar: FastOpusStatusBar;
   private readonly disposables: vscode.Disposable[] = [];
@@ -54,6 +60,9 @@ class FastOpusController implements CommandHost, vscode.Disposable {
   private shimStatusInFlight: Promise<ShimStatus> | undefined;
   private lastShimStatus: ShimStatus | undefined;
   private lastShimStatusAt = 0;
+  private readonly claudeProjectsDir: string;
+  private costScanInFlight: Promise<void> | undefined;
+  private readonly costScanTimer: NodeJS.Timeout;
 
   constructor(
     readonly context: vscode.ExtensionContext,
@@ -62,23 +71,41 @@ class FastOpusController implements CommandHost, vscode.Disposable {
   ) {
     const config = (): vscode.WorkspaceConfiguration => vscode.workspace.getConfiguration(CONFIG_SECTION);
 
+    // Extension tests keep all files under the extension's global storage and never read the real ~/.claude.
+    const testMode = context.extensionMode === vscode.ExtensionMode.Test;
+    const home = testMode ? path.join(context.globalStorageUri.fsPath, 'test-home') : defaultFastOpusHome();
+    this.claudeProjectsDir = testMode ? path.join(home, 'claude-projects') : defaultClaudeProjectsDir();
+
+    this.cost = new CostTracker(
+      createFileCostStore(path.join(home, 'cost.json')),
+      () => this.statusBar.render(),
+      (err) => log.warn(`Could not update the estimated cost: ${describeError(err)}`),
+    );
+
     this.provider = registerFastOpusProvider({
       log,
       credentials: { getStoredApiKey: () => Promise.resolve(context.secrets.get(API_KEY_SECRET)) },
       getConfig: () => readProviderConfig(config()),
+      onRequest: (info) => void this.cost.record('copilot', info),
     });
 
-    const testMode = context.extensionMode === vscode.ExtensionMode.Test;
     this.shim = new ClaudeAgentShimManager({
       log,
       appRoot: vscode.env.appRoot,
       userDataPath: userDataPathFromGlobalStorage(context.globalStorageUri.fsPath),
       logsDir: context.logUri.fsPath,
       extensionVersion: String((context.extension.packageJSON as { version?: unknown }).version ?? '0.0.0'),
-      ...(testMode ? { home: path.join(context.globalStorageUri.fsPath, 'test-home'), envVar: createMemoryUserEnvVar() } : {}),
+      ...(testMode ? { home, envVar: createMemoryUserEnvVar() } : {}),
     });
 
-    this.statusBar = new FastOpusStatusBar(this.provider, COMMANDS.showStatus);
+    this.statusBar = new FastOpusStatusBar(
+      {
+        getSpeedState: () => this.provider.getSpeedState(),
+        getLastRequestInfo: () => this.provider.getLastRequestInfo(),
+        getCostSummary: () => this.cost.summary(),
+      },
+      COMMANDS.showStatus,
+    );
     this.disposables.push(
       this.provider,
       this.statusBar,
@@ -91,6 +118,7 @@ class FastOpusController implements CommandHost, vscode.Disposable {
       vscode.window.onDidChangeWindowState((e) => {
         if (!e.focused) return;
         this.statusBar.render();
+        void this.refreshCost();
         // Agent sessions write shim.log in another process; re-read it so the tooltip is not stale.
         if (Date.now() - this.lastShimStatusAt > FOCUS_REFRESH_MS) {
           void this.refreshShimStatus().catch((err) => this.log.warn(`Shim status refresh failed: ${describeError(err)}`));
@@ -98,6 +126,10 @@ class FastOpusController implements CommandHost, vscode.Disposable {
       }),
       ...registerCommands(this),
     );
+    this.costScanTimer = setInterval(() => {
+      if (vscode.window.state.focused) void this.refreshCost();
+    }, COST_SCAN_MS);
+    this.costScanTimer.unref();
 
     const problem = baseUrlProblem(config());
     if (problem) log.warn(problem);
@@ -105,6 +137,7 @@ class FastOpusController implements CommandHost, vscode.Disposable {
 
   /** Background upkeep after activation. Never throws. */
   async startBackgroundTasks(): Promise<void> {
+    void this.refreshCost();
     try {
       const status = await this.refreshShimStatus();
       // 'error' is included on purpose: missing or damaged shim/store files leave the Claude agent
@@ -148,6 +181,18 @@ class FastOpusController implements CommandHost, vscode.Disposable {
     return this.shimStatusInFlight;
   }
 
+  /** Loads the shared totals and counts fast-mode usage Claude Code logged since the last look. Never rejects. */
+  refreshCost(): Promise<void> {
+    this.costScanInFlight ??= countClaudeUsage(this.cost, this.claudeProjectsDir)
+      .then((counted) => {
+        if (counted > 0) this.log.trace(`Counted ${counted} fast-mode request(s) from Claude Code's session logs.`);
+      })
+      .finally(() => {
+        this.costScanInFlight = undefined;
+      });
+    return this.costScanInFlight;
+  }
+
   private onConfigChanged(e: vscode.ConfigurationChangeEvent): void {
     const affects = (key: string): boolean => e.affectsConfiguration(`${CONFIG_SECTION}.${key}`);
     if (PROVIDER_SETTING_KEYS.some(affects)) {
@@ -173,6 +218,7 @@ class FastOpusController implements CommandHost, vscode.Disposable {
 
   dispose(): void {
     this.lifetime.abort(new Error('Fast Opus is shutting down.'));
+    clearInterval(this.costScanTimer);
     for (const d of this.disposables.splice(0).reverse()) {
       try {
         d.dispose();

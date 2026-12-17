@@ -9,7 +9,7 @@ import {
   prepareTools,
   sanitizeIdentifier,
 } from '../../src/provider/convert';
-import { buildModelInfos } from '../../src/provider/models';
+import { buildModelInfos, modelRouteForId } from '../../src/provider/models';
 import { readModelOptions, resolveEffort } from '../../src/provider/request';
 import { IMAGE_TOKENS, PDF_PAGE_TOKENS, estimatePdfPages, estimateTokens } from '../../src/provider/tokenCount';
 import { DEFAULT_PROVIDER_CONFIG, MODEL_IDS } from '../../src/provider/types';
@@ -265,22 +265,58 @@ describe('provider model options and effort', () => {
 });
 
 describe('provider models and token count', () => {
-  it('advertises the fast model always and the standard model only when enabled, without forbidden capabilities', () => {
-    const fastOnly = buildModelInfos(DEFAULT_PROVIDER_CONFIG);
-    assert.deepEqual(fastOnly.map((m) => m.id), [MODEL_IDS.fast]);
+  it('advertises the fast models always and the standard models only when enabled, without forbidden capabilities', () => {
+    const base = { ...DEFAULT_PROVIDER_CONFIG, maxInputTokens: 400_000 };
+    const fastOnly = buildModelInfos(base);
+    assert.deepEqual(fastOnly.map((m) => m.id), [MODEL_IDS.fast, MODEL_IDS.fableFast]);
     const m = fastOnly[0];
     assert.ok(m.id.startsWith('claude-opus-5'));
     assert.equal(m.family, 'claude-opus-5-5');
     assert.deepEqual(m.capabilities, { toolCalling: true, imageInput: true });
-    assert.equal(m.maxInputTokens, 200_000);
-    assert.equal(m.maxOutputTokens, 64_000);
+    assert.equal(m.maxInputTokens, 400_000);
+    assert.equal(m.maxOutputTokens, 128_000);
     assert.equal(m.configurationSchema.properties.reasoningEffort.default, 'high');
     assert.match(m.detail, /\$8\/\$40/);
-    for (const forbidden of ['editTools', 'apiType', 'adaptiveThinking']) assert.ok(!(forbidden in m.capabilities));
-    const both = buildModelInfos({ ...DEFAULT_PROVIDER_CONFIG, showStandardModel: true, effort: 'low' });
-    assert.deepEqual(both.map((x) => x.id), [MODEL_IDS.fast, MODEL_IDS.standard]);
-    assert.equal(both[1].name, 'Claude Opus 5.5 (Standard)');
-    assert.equal(both[1].configurationSchema.properties.reasoningEffort.default, 'low');
+    const fable = fastOnly[1];
+    assert.equal(fable.name, 'Claude Fable 5.2 (Fast)');
+    assert.equal(fable.family, 'claude-fable-5-2');
+    assert.match(fable.detail, /\$16\/\$80/);
+    for (const info of fastOnly) {
+      for (const forbidden of ['editTools', 'apiType', 'adaptiveThinking']) assert.ok(!(forbidden in info.capabilities));
+    }
+    const all = buildModelInfos({ ...base, showStandardModel: true, effort: 'low' });
+    assert.deepEqual(all.map((x) => x.id), [MODEL_IDS.fast, MODEL_IDS.fableFast, MODEL_IDS.standard, MODEL_IDS.fableStandard]);
+    assert.equal(all[2].name, 'Claude Opus 5.5 (Standard)');
+    assert.equal(all[3].name, 'Claude Fable 5.2 (Standard)');
+    assert.equal(all[2].configurationSchema.properties.reasoningEffort.default, 'low');
+  });
+
+  it('adds a long-context twin after each model when the budget exceeds 400K', () => {
+    const models = buildModelInfos(DEFAULT_PROVIDER_CONFIG);
+    assert.deepEqual(models.map((m) => m.id), [MODEL_IDS.fast, MODEL_IDS.fastLong, MODEL_IDS.fableFast, MODEL_IDS.fableFastLong]);
+    assert.deepEqual(models.map((m) => m.maxInputTokens), [400_000, 1_000_000, 400_000, 1_000_000]);
+    assert.equal(models[1].name, 'Claude Opus 5.5 (Fast, 1M)');
+    assert.equal(models[3].name, 'Claude Fable 5.2 (Fast, 1M)');
+    assert.match(models[3].detail, /^1M context · .*\$16\/\$80/);
+    const custom = buildModelInfos({ ...DEFAULT_PROVIDER_CONFIG, maxInputTokens: 600_000, showStandardModel: true });
+    assert.equal(custom.length, 8);
+    assert.equal(custom[1].name, 'Claude Opus 5.5 (Fast, 600K)');
+    assert.equal(custom[5].id, MODEL_IDS.standardLong);
+    const small = buildModelInfos({ ...DEFAULT_PROVIDER_CONFIG, maxInputTokens: 100_000 });
+    assert.deepEqual(small.map((m) => m.maxInputTokens), [100_000, 100_000], 'a budget under 400K caps the regular models');
+  });
+
+  it('routes each picker id to its API model and speed kind', () => {
+    for (const [id, long] of [[MODEL_IDS.fast, MODEL_IDS.fastLong], [MODEL_IDS.standard, MODEL_IDS.standardLong]] as const) {
+      const kind = id === MODEL_IDS.fast ? 'fast' : 'standard';
+      assert.deepEqual(modelRouteForId(id), { apiModel: 'claude-opus-5-5', kind });
+      assert.deepEqual(modelRouteForId(long), { apiModel: 'claude-opus-5-5', kind });
+    }
+    for (const [id, long] of [[MODEL_IDS.fableFast, MODEL_IDS.fableFastLong], [MODEL_IDS.fableStandard, MODEL_IDS.fableStandardLong]] as const) {
+      const kind = id === MODEL_IDS.fableFast ? 'fast' : 'standard';
+      assert.deepEqual(modelRouteForId(id), { apiModel: 'claude-fable-5-2', kind });
+      assert.deepEqual(modelRouteForId(long), { apiModel: 'claude-fable-5-2', kind });
+    }
   });
 
   it('estimates ceil(chars/3.5) and a fixed cost per image', () => {

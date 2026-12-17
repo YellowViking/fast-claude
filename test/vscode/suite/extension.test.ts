@@ -3,6 +3,8 @@
 // "Enable Fast Mode for Claude Agent" is deliberately not exercised here: it would set a real user
 // environment variable. The shim manager is covered by unit and integration tests instead.
 import * as assert from 'node:assert/strict';
+import { promises as fsp } from 'node:fs';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { FastOpusApi } from '../../../src/api';
 import { ControlClient, ENV_MOCK_URL, type ControlRequest } from '../control';
@@ -75,7 +77,10 @@ suite('Fast Opus extension', () => {
   test('exported API works', async () => {
     assert.equal(api.apiVersion, 1);
     assert.equal(api.vendor, 'fast-opus');
-    assert.deepEqual({ ...api.modelIds }, { fast: 'claude-opus-5-5-fast', standard: 'claude-opus-5-5-standard' });
+    assert.equal(api.modelIds.fast, 'claude-opus-5-5-fast');
+    assert.equal(api.modelIds.standard, 'claude-opus-5-5-standard');
+    assert.equal(api.modelIds.fableFast, 'claude-fable-5-2-fast');
+    assert.equal(api.modelIds.fastLong, 'claude-opus-5-5-fast-long');
     const options = api.agentSdkFastOptions();
     assert.deepEqual(options, { settings: { fastMode: true } });
     (options.settings as { fastMode: boolean }).fastMode = false;
@@ -93,7 +98,13 @@ suite('Fast Opus extension', () => {
     assert.equal(model.id, 'claude-opus-5-5-fast');
     assert.equal(model.name, 'Claude Opus 5.5 (Fast)');
     assert.equal(model.family, 'claude-opus-5-5');
-    assert.equal(model.maxInputTokens, 200_000);
+    assert.equal(model.maxInputTokens, 400_000);
+    const long = await vscode.lm.selectChatModels({ vendor: 'fast-opus', id: 'claude-opus-5-5-fast-long' });
+    assert.equal(long.length, 1, 'the long-context model is registered');
+    assert.equal(long[0].maxInputTokens, 1_000_000);
+    const fable = await vscode.lm.selectChatModels({ vendor: 'fast-opus', id: 'claude-fable-5-2-fast' });
+    assert.equal(fable.length, 1, 'the Fable fast model is registered');
+    assert.equal(fable[0].family, 'claude-fable-5-2');
     const standard = await vscode.lm.selectChatModels({ vendor: 'fast-opus', id: 'claude-opus-5-5-standard' });
     assert.equal(standard.length, 0, 'the standard model is hidden by default');
   });
@@ -117,6 +128,21 @@ suite('Fast Opus extension', () => {
     assert.deepEqual(body.cache_control, { type: 'ephemeral' });
     for (const key of ['temperature', 'top_p', 'top_k']) assert.ok(!(key in body), `no ${key}`);
     assert.match(req.anthropicBeta ?? '', /server-side-fallback-2026-07-01/);
+  });
+
+  test('a chat request is added to the estimated cost file under the test home', async () => {
+    await control.enqueue({ type: 'sse', spec: { blocks: [{ type: 'text', text: 'counted' }] } });
+    const model = await fastModel();
+    await collect(await model.sendRequest([vscode.LanguageModelChatMessage.User('Count me')], {}, token()));
+    const { claudeAgent } = await api.getStatus();
+    const file = path.join(path.dirname(claudeAgent.shimRoot), 'cost.json');
+    assert.match(file, /test-home/);
+    const copilot = await waitFor('the request in cost.json', async () => {
+      const text = await fsp.readFile(file, 'utf8').catch(() => undefined);
+      const counted = text ? (JSON.parse(text) as { total?: { copilot?: { requests: number; usd: number; outputTokens: number } } }).total?.copilot : undefined;
+      return counted && counted.requests > 0 ? counted : undefined;
+    });
+    assert.ok(copilot.usd > 0 && copilot.outputTokens > 0, JSON.stringify(copilot));
   });
 
   test('the effort setting applies to the next request', async () => {

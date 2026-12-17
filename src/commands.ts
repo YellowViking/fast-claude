@@ -1,13 +1,22 @@
 // Command handlers and the "Show Status" quick pick.
 import * as vscode from 'vscode';
 import { CONFIG_SECTION, SETTINGS, readClaudeAgentFastMode, readProviderConfig } from './config';
+import type { CostTracker } from './costTracker';
 import { describeError, type Logger } from './log';
 import { showLegacyReport } from './legacyUi';
 import type { BenchmarkResult, ProviderHandle } from './provider';
 import { DEFAULT_BASE_URL } from './provider/types';
 import { redactSecrets } from './redact';
 import { SDK_ROOT_ENV_VAR, type ClaudeAgentShimManager, type ShimStatus } from './shim';
-import { describeLastRequest, describeShimActivity, describeShimState, describeSpeedState } from './statusText';
+import {
+  COST_SOURCE_LABELS,
+  describeCostBucket,
+  describeLastRequest,
+  describeShimActivity,
+  describeShimState,
+  describeSourceCost,
+  describeSpeedState,
+} from './statusText';
 
 export const COMMANDS = {
   setApiKey: 'fastOpus.setApiKey',
@@ -18,6 +27,7 @@ export const COMMANDS = {
   claudeAgentRepair: 'fastOpus.claudeAgent.repair',
   testFastMode: 'fastOpus.testFastMode',
   benchmark: 'fastOpus.benchmark',
+  resetCost: 'fastOpus.resetCost',
   showLog: 'fastOpus.showLog',
   showLegacyReport: 'fastOpus.showLegacyReport',
 } as const;
@@ -32,9 +42,12 @@ export interface CommandHost {
   readonly log: Logger;
   readonly channel: vscode.LogOutputChannel;
   readonly provider: ProviderHandle;
+  readonly cost: CostTracker;
   readonly shim: ClaudeAgentShimManager;
   /** Re-reads the shim status and updates the status bar. */
   refreshShimStatus(): Promise<ShimStatus>;
+  /** Brings the estimated cost up to date, including usage from Claude Code's session logs. Never rejects. */
+  refreshCost(): Promise<void>;
 }
 
 export function registerCommands(host: CommandHost): vscode.Disposable[] {
@@ -56,6 +69,7 @@ export function registerCommands(host: CommandHost): vscode.Disposable[] {
     run(COMMANDS.claudeAgentRepair, () => repairClaudeAgent(host)),
     run(COMMANDS.testFastMode, () => testFastMode(host)),
     run(COMMANDS.benchmark, () => benchmark(host)),
+    run(COMMANDS.resetCost, () => resetCost(host)),
     run(COMMANDS.showLog, async () => host.channel.show()),
     run(COMMANDS.showLegacyReport, () => showLegacyReport(host.log)),
   ];
@@ -137,6 +151,7 @@ async function testFastMode(host: CommandHost): Promise<void> {
     (_progress, token) => host.provider.testFastMode(token),
   );
   if (!result) return; // cancelled
+  void host.cost.record('test', result.cost);
   const tps = result.ms > 0 ? ` (${((result.outputTokens * 1000) / result.ms).toFixed(1)} tokens/s including latency)` : '';
   const summary = `${result.outputTokens} output tokens in ${result.ms} ms${tps}.`;
   if (result.observedSpeed === 'fast') {
@@ -177,10 +192,24 @@ async function benchmark(host: CommandHost): Promise<void> {
     (_progress, token) => host.provider.benchmark(token),
   );
   if (!result) return; // cancelled
+  for (const run of [result.fast, result.standard]) void host.cost.record('test', run.cost);
   const lines = [formatRun(result.fast), formatRun(result.standard)];
   if (result.speedup !== undefined) lines.push(`Fast mode generated ${result.speedup.toFixed(2)}x as many tokens per second (time to first token excluded).`);
   if (result.fast.observedSpeed !== 'fast') lines.push('The fast request was not served at speed "fast", so this is not a fast-mode measurement.');
   await vscode.window.showInformationMessage('Fast Opus benchmark', { modal: true, detail: lines.join('\n\n') });
+}
+
+async function resetCost(host: CommandHost): Promise<void> {
+  await host.refreshCost();
+  const { total, since } = host.cost.summary();
+  const confirm = await vscode.window.showWarningMessage(
+    'Reset the estimated cost?',
+    { modal: true, detail: `This clears the totals counted since ${new Date(since).toLocaleDateString()} (${describeCostBucket(total)}).` },
+    'Reset',
+  );
+  if (confirm !== 'Reset') return;
+  await host.cost.reset();
+  host.log.info('Estimated cost totals reset.');
 }
 
 // --- Claude agent shim ------------------------------------------------------------------------
@@ -305,7 +334,7 @@ interface StatusItem extends vscode.QuickPickItem {
 }
 
 async function showStatus(host: CommandHost): Promise<void> {
-  const shim = await host.refreshShimStatus();
+  const [shim] = await Promise.all([host.refreshShimStatus(), host.refreshCost()]);
   const config = readProviderConfig(vscode.workspace.getConfiguration(CONFIG_SECTION));
   const storedKey = (await host.context.secrets.get(API_KEY_SECRET)) !== undefined;
   const envKey = !!process.env.ANTHROPIC_API_KEY || !!process.env.ANTHROPIC_AUTH_TOKEN;
@@ -329,6 +358,15 @@ async function showStatus(host: CommandHost): Promise<void> {
   if (storedKey) items.push({ label: '$(trash) Clear Stored API Key', action: exec(COMMANDS.clearApiKey) });
   items.push({ label: '$(beaker) Test Fast Mode...', description: 'one tiny billed request', action: exec(COMMANDS.testFastMode) });
   items.push({ label: '$(dashboard) Benchmark Fast vs Standard...', description: 'two billed requests, about $0.05', action: exec(COMMANDS.benchmark) });
+
+  const cost = host.cost.summary();
+  items.push(separator('Estimated cost (all fast-model usage, list prices)'));
+  items.push({ label: '$(credit-card) Today', description: describeCostBucket(cost.today) });
+  items.push({ label: '$(credit-card) Since this window opened', description: describeCostBucket(cost.session) });
+  items.push({ label: '$(credit-card) This month', description: describeCostBucket(cost.month) });
+  items.push({ label: `$(credit-card) Since ${new Date(cost.since).toLocaleDateString()}`, description: describeCostBucket(cost.total) });
+  for (const s of cost.sources) items.push({ label: `$(symbol-number) ${COST_SOURCE_LABELS[s.source]}`, description: describeSourceCost(s) });
+  if (cost.total.requests > 0) items.push({ label: '$(clear-all) Reset Estimated Cost...', action: exec(COMMANDS.resetCost) });
 
   items.push(separator('Claude agent (VS Code agent host)'));
   items.push({ label: '$(hubot) State', description: describeShimState(shim) });

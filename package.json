@@ -82,6 +82,11 @@
         "category": "Fast Opus"
       },
       {
+        "command": "fastOpus.resetCost",
+        "title": "Reset Estimated Cost",
+        "category": "Fast Opus"
+      },
+      {
         "command": "fastOpus.showLog",
         "title": "Show Log",
         "category": "Fast Opus"
@@ -117,19 +122,19 @@
         },
         "fastOpus.copilot.maxInputTokens": {
           "type": "integer",
-          "default": 200000,
+          "default": 1000000,
           "scope": "application",
           "minimum": 8000,
           "maximum": 1000000,
-          "markdownDescription": "Context budget advertised to Copilot. Copilot fills prompts up to this size before summarizing, so it is also a cost guard: fast mode bills $8 per million input tokens. Opus 5.5 supports up to 1,000,000. Application scope, so a workspace cannot raise it."
+          "markdownDescription": "Context budget of the long-context models (for example **Claude Opus 5.5 (Fast, 1M)**). The regular models advertise 400,000; set this to 400,000 or less to hide the long-context models and cap the regular ones. Copilot fills prompts up to the advertised size before summarizing, so it is also a cost guard: fast mode bills $8 (Opus 5.5) or $16 (Fable 5.2) per million input tokens. Both models support up to 1,000,000. Application scope, so a workspace cannot raise it."
         },
         "fastOpus.copilot.maxOutputTokens": {
           "type": "integer",
-          "default": 64000,
+          "default": 128000,
           "scope": "application",
           "minimum": 1024,
           "maximum": 128000,
-          "markdownDescription": "`max_tokens` per request. Requests always stream. Opus 5.5 supports up to 128,000. Application scope, so a workspace cannot raise it."
+          "markdownDescription": "`max_tokens` per request. Requests always stream. Opus 5.5 and Fable 5.2 support up to 128,000. Application scope, so a workspace cannot raise it."
         },
         "fastOpus.copilot.showThinking": {
           "type": "boolean",
@@ -141,7 +146,7 @@
           "type": "boolean",
           "default": false,
           "scope": "application",
-          "markdownDescription": "Also offer **Claude Opus 5.5 (Standard)**, which never requests fast mode."
+          "markdownDescription": "Also offer **Claude Opus 5.5 (Standard)** and **Claude Fable 5.2 (Standard)**, which never request fast mode."
         },
         "fastOpus.fallbackToStandard": {
           "type": "boolean",

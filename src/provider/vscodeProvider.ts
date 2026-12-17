@@ -5,13 +5,12 @@ import { RefusalFallbackSupport, describeChatError, runChatTurn } from './chat';
 import { ClientCache, resolveBaseUrl } from './client';
 import { prepareRequest, ToolMode, type ThinkingPartTest } from './convert';
 import { FastSpeedState } from './fastState';
-import { buildModelInfos, modelKindForId, type FastOpusModelInfo } from './models';
+import { buildModelInfos, modelRouteForId, type FastOpusModelInfo } from './models';
 import { runFastProbe, runSpeedBenchmark, type BenchmarkResult, type ProbeResult } from './probe';
 import { readModelOptions, resolveEffort } from './request';
 import type { PartFactory } from './stream';
 import { estimateTokens } from './tokenCount';
 import {
-  API_MODEL,
   FAST_OPUS_VENDOR,
   type CredentialSource,
   type FastOpusErrorCode,
@@ -46,6 +45,8 @@ export interface ProviderDeps {
   log: Logger;
   credentials: CredentialSource;
   getConfig: () => ProviderConfig;
+  /** Called after each completed chat request (not for Test Fast Mode or the benchmark). */
+  onRequest?: (info: LastRequestInfo) => void;
 }
 
 /** Proposal-only part class (languageModelThinkingPart); present on the API object in 1.150 but not in stable typings. */
@@ -113,7 +114,7 @@ class FastOpusChatProvider implements vscode.LanguageModelChatProvider<FastOpusM
     token: vscode.CancellationToken,
   ): Promise<void> {
     const config = this.deps.getConfig();
-    const kind = modelKindForId(model.id);
+    const { kind, apiModel } = modelRouteForId(model.id);
     const effort = resolveEffort(options.modelConfiguration, options.modelOptions, config.effort);
     const ignored = readModelOptions(options.modelOptions).ignored;
     if (ignored.length > 0) this.deps.log.trace(`Ignoring modelOptions keys: ${ignored.join(', ')}`);
@@ -132,17 +133,18 @@ class FastOpusChatProvider implements vscode.LanguageModelChatProvider<FastOpusM
       const client = this.clients.get({ apiKey, baseUrl: config.baseUrl });
       const outcome = await runChatTurn(
         { client, speedState: this.speedState, log: this.deps.log, refusalFallback: this.refusalFallback },
-        { model: kind, prepared, config, effort, factory: this.factory, progress, signal: controller.signal },
+        { model: kind, apiModel, prepared, config, effort, factory: this.factory, progress, signal: controller.signal },
       );
       if (outcome.kind === 'cancelled') return;
       this.lastInfo = outcome.info;
+      this.deps.onRequest?.(outcome.info);
       const { turn } = outcome;
       this.deps.log.info(
         `${model.id} via ${options.requestInitiator ?? 'unknown'}: effort=${effort} requested=${outcome.requestedSpeed}` +
           `${outcome.fellBack ? ' (fell back)' : ''} observed=${turn.observedSpeed ?? 'unknown'} stop=${turn.stopReason} ` +
           `in=${turn.inputTokens} cacheRead=${turn.cacheReadTokens} cacheWrite=${turn.cacheCreationTokens} out=${turn.outputTokens}` +
           (outcome.info.tokensPerSecond !== undefined ? ` tps=${outcome.info.tokensPerSecond.toFixed(1)}` : '') +
-          (turn.fallbackModel ? ` refusalFallback=${turn.fallbackModel}` : turn.model && turn.model !== API_MODEL ? ` model=${turn.model}` : ''),
+          (turn.fallbackModel ? ` refusalFallback=${turn.fallbackModel}` : turn.model && turn.model !== apiModel ? ` model=${turn.model}` : ''),
       );
     } catch (err) {
       if (token.isCancellationRequested) return;

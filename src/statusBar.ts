@@ -1,16 +1,19 @@
-// "$(zap) Fast Opus" status bar item. Click opens the status view.
+// "$(zap) Fast Opus" status bar item and the estimated-cost item next to it. Click opens the status view.
 import * as vscode from 'vscode';
+import type { CostSummary } from './costTracker';
 import type { LastRequestInfo, SpeedState } from './provider/types';
 import type { ShimStatus } from './shim';
-import { buildTooltipMarkdown, statusSeverity } from './statusText';
+import { buildCostTooltipMarkdown, buildTooltipMarkdown, formatUsd, statusSeverity } from './statusText';
 
 export interface StatusBarSources {
   getSpeedState(): SpeedState;
   getLastRequestInfo(): LastRequestInfo | undefined;
+  getCostSummary(): CostSummary;
 }
 
 export class FastOpusStatusBar implements vscode.Disposable {
   private readonly item: vscode.StatusBarItem;
+  private readonly costItem: vscode.StatusBarItem;
   private shim: ShimStatus | undefined;
   private cooldownTimer: NodeJS.Timeout | undefined;
 
@@ -19,8 +22,13 @@ export class FastOpusStatusBar implements vscode.Disposable {
     this.item.name = 'Fast Opus';
     this.item.text = '$(zap) Fast Opus';
     this.item.command = command;
+    // Right-aligned items sort by descending priority, so 99 sits directly right of the main item.
+    this.costItem = vscode.window.createStatusBarItem('fastOpus.cost', vscode.StatusBarAlignment.Right, 99);
+    this.costItem.name = 'Fast Opus Estimated Cost';
+    this.costItem.command = command;
     this.render();
     this.item.show();
+    this.costItem.show();
   }
 
   setShimStatus(status: ShimStatus | undefined): void {
@@ -32,10 +40,13 @@ export class FastOpusStatusBar implements vscode.Disposable {
     // getSpeedState() also flips an expired cooldown back to fast.
     const speed = this.sources.getSpeedState();
     const severity = statusSeverity(speed, this.shim);
+    const cost = this.sources.getCostSummary();
+    const last = this.sources.getLastRequestInfo();
     this.item.text = speed.kind === 'fast' ? '$(zap) Fast Opus' : '$(zap) Fast Opus (standard)';
     this.item.backgroundColor = severity === 'warning' ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
-    const tooltip = new vscode.MarkdownString(buildTooltipMarkdown(speed, this.sources.getLastRequestInfo(), this.shim), true);
-    this.item.tooltip = tooltip;
+    this.item.tooltip = new vscode.MarkdownString(buildTooltipMarkdown(speed, last, this.shim, cost), true);
+    this.costItem.text = `$(credit-card) ${formatUsd(cost.today.usd)}`;
+    this.costItem.tooltip = new vscode.MarkdownString(buildCostTooltipMarkdown(cost, last), true);
     this.scheduleCooldownEnd(speed);
   }
 
@@ -51,5 +62,6 @@ export class FastOpusStatusBar implements vscode.Disposable {
   dispose(): void {
     if (this.cooldownTimer) clearTimeout(this.cooldownTimer);
     this.item.dispose();
+    this.costItem.dispose();
   }
 }

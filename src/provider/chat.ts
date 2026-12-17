@@ -11,9 +11,11 @@ import {
   type FastFailure,
   type FastSpeedState,
 } from './fastState';
+import { estimateCostUsd } from './pricing';
 import { buildRequest } from './request';
 import { StreamTranslator, type PartFactory, type ProgressSink, type TurnResult } from './stream';
 import {
+  API_MODEL,
   FastOpusError,
   REFUSAL_FALLBACK_BETA,
   SET_KEY_HINT,
@@ -34,6 +36,8 @@ const MAX_HONOURED_RETRY_AFTER_MS = 60_000;
 
 export interface ChatTurnRequest<P> {
   model: ModelKind;
+  /** Messages API model id; claude-opus-5-5 when absent. */
+  apiModel?: string;
   prepared: PreparedRequest;
   config: ProviderConfig;
   effort: Effort;
@@ -106,10 +110,13 @@ export async function runChatTurn<P>(deps: ChatTurnDeps, req: ChatTurnRequest<P>
   const startedAt = now();
   const speed: Speed = req.model === 'fast' ? deps.speedState.speedForFastModel() : 'standard';
   const canFallBack = speed === 'fast' && req.config.fallbackToStandard;
-  const translator = (): StreamTranslator<P> => new StreamTranslator(req.factory, req.progress, req.prepared.tools.originalNames, now);
+  const apiModel = req.apiModel ?? API_MODEL;
+  const translator = (): StreamTranslator<P> =>
+    new StreamTranslator(req.factory, req.progress, req.prepared.tools.originalNames, now, apiModel);
 
   const stream = async (attemptSpeed: Speed, maxRetries: number, t: StreamTranslator<P>, refusalFallback: boolean): Promise<TurnResult> => {
     const built = buildRequest(req.prepared, {
+      model: apiModel,
       speed: attemptSpeed,
       effort: req.effort,
       maxOutputTokens: req.config.maxOutputTokens,
@@ -211,13 +218,26 @@ export async function runChatTurn<P>(deps: ChatTurnDeps, req: ChatTurnRequest<P>
   }
 
   const generationMs = turn.endedAt - (turn.firstDeltaAt ?? startedAt);
+  const costUsd = estimateCostUsd({
+    model: turn.fallbackModel ?? turn.model,
+    speed: turn.observedSpeed ?? requestedSpeed,
+    inputTokens: turn.inputTokens,
+    cacheReadTokens: turn.cacheReadTokens,
+    cacheCreationTokens: turn.cacheCreationTokens,
+    outputTokens: turn.outputTokens,
+  });
   const info: LastRequestInfo = {
     at: turn.endedAt,
     model: turn.model,
+    requestedModel: apiModel,
     requestedSpeed,
     observedSpeed: turn.observedSpeed,
+    inputTokens: turn.inputTokens + turn.cacheReadTokens + turn.cacheCreationTokens,
+    cacheReadTokens: turn.cacheReadTokens,
+    cacheWriteTokens: turn.cacheCreationTokens,
     outputTokens: turn.outputTokens,
     ...(generationMs > 0 ? { tokensPerSecond: (turn.outputTokens * 1000) / generationMs } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
   };
   return { kind: 'done', turn, requestedSpeed, fellBack, info };
 }

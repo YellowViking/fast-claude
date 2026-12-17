@@ -5,11 +5,24 @@ import assert from 'node:assert/strict';
 import * as path from 'node:path';
 import { createFastOpusApi } from '../../src/api';
 import { PROVIDER_SETTING_KEYS, baseUrlProblem, normalizeBaseUrl, readClaudeAgentFastMode, readLegacyWarnings, readProviderConfig, type ConfigReader } from '../../src/config';
+import { CostTracker, dayKey, parseCostState, type CostStore } from '../../src/costTracker';
 import { userDataPathFromGlobalStorage } from '../../src/hostPaths';
+import { estimateCostUsd } from '../../src/provider/pricing';
 import { DEFAULT_PROVIDER_CONFIG } from '../../src/provider/types';
 import { redactSecrets } from '../../src/redact';
 import type { ShimStatus } from '../../src/shim';
-import { buildTooltipMarkdown, describeLastRequest, describeShimActivity, describeShimState, describeSpeedState, statusSeverity } from '../../src/statusText';
+import {
+  buildCostTooltipMarkdown,
+  buildTooltipMarkdown,
+  describeCostBucket,
+  describeLastRequest,
+  describeShimActivity,
+  describeShimState,
+  describeSourceCost,
+  describeSpeedState,
+  formatUsd,
+  statusSeverity,
+} from '../../src/statusText';
 
 function reader(values: Record<string, unknown>): ConfigReader {
   return { get: <T>(key: string) => values[key] as T | undefined };
@@ -144,12 +157,155 @@ describe('status wording', () => {
     assert.match(mismatch ?? '', /SDK 0\.3\.304 although VS Code expects 0\.3\.310/);
     assert.match(describeLastRequest({ at: 0, model: 'claude-opus-4-8', requestedSpeed: 'fast', observedSpeed: 'standard' }) ?? '', /answered by claude-opus-4-8/);
     assert.doesNotMatch(describeLastRequest({ at: 0, model: 'claude-opus-5-5', requestedSpeed: 'fast', observedSpeed: 'fast' }) ?? '', /answered by/);
+    const fable = { at: 0, model: 'claude-fable-5-2', requestedModel: 'claude-fable-5-2', requestedSpeed: 'fast', observedSpeed: 'fast' } as const;
+    assert.doesNotMatch(describeLastRequest(fable) ?? '', /answered by/);
+    assert.match(describeLastRequest({ ...fable, model: 'claude-opus-5-5' }) ?? '', /answered by claude-opus-5-5/);
   });
 
   it('builds a tooltip with problems and escapes markdown', () => {
     const md = buildTooltipMarkdown({ kind: 'fast' }, undefined, shimStatus({ state: 'error', problems: ['Run *Repair*'] }));
     assert.match(md, /\*\*Copilot Chat:\*\* Fast mode/);
     assert.match(md, /Run \\\*Repair\\\*/);
+    assert.doesNotMatch(md, /Estimated cost/);
+  });
+});
+
+describe('estimated cost', () => {
+  const usage = { inputTokens: 1_000_000, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 0 };
+  const near = (actual: number | undefined, expected: number): void => assert.ok(Math.abs((actual ?? NaN) - expected) < 1e-9, `${actual} != ${expected}`);
+
+  it('prices by answering model and served speed, with cache multipliers on top', () => {
+    near(estimateCostUsd({ ...usage, model: 'claude-opus-5-5', speed: 'fast' }), 8);
+    near(estimateCostUsd({ ...usage, model: 'claude-opus-5-5', speed: 'standard' }), 4);
+    near(estimateCostUsd({ ...usage, model: 'claude-fable-5-2', speed: 'fast' }), 16);
+    near(estimateCostUsd({ ...usage, model: 'claude-fable-5-2', speed: null }), 8);
+    near(estimateCostUsd({ ...usage, model: 'claude-opus-5-20260301', speed: 'fast' }), 10);
+    near(estimateCostUsd({ ...usage, model: 'claude-opus-4-8', speed: 'fast' }), 5);
+    const mixed = { inputTokens: 0, cacheReadTokens: 1_000_000, cacheCreationTokens: 1_000_000, outputTokens: 1_000_000 };
+    near(estimateCostUsd({ ...mixed, model: 'claude-opus-5-5', speed: 'fast' }), 8 * 0.05 + 8 * 1.25 + 40);
+    near(estimateCostUsd({ ...mixed, model: 'claude-fable-5-2', speed: 'fast' }), 16 * 0.025 + 16 * 1.25 + 80);
+    near(estimateCostUsd({ ...mixed, model: 'claude-opus-5-5', speed: 'fast', cacheCreation1hTokens: 250_000 }), 8 * 0.05 + 8 * 1.25 * 0.75 + 8 * 2 * 0.25 + 40);
+    assert.equal(estimateCostUsd({ ...usage, model: 'claude-unknown-9', speed: 'fast' }), undefined);
+  });
+
+  /** A store as two VS Code windows share it. */
+  function memoryStore(raw?: unknown): CostStore & { raw: unknown; writes: number } {
+    const store = {
+      raw,
+      writes: 0,
+      update: async (change: Parameters<CostStore['update']>[0]) => {
+        const { state, write } = await change(store.raw);
+        if (write) {
+          store.raw = JSON.parse(JSON.stringify(state));
+          store.writes++;
+        }
+        return state;
+      },
+    };
+    return store;
+  }
+
+  it('tracks sources, day, month and total across windows, and resets', async () => {
+    const store = memoryStore();
+    let changes = 0;
+    const at = (day: number, month = 11): number => new Date(2026, month, day, 12).getTime();
+    const a = new CostTracker(store, () => changes++);
+    await a.record('copilot', { costUsd: 1.5, inputTokens: 1000, outputTokens: 10 }, at(30, 10));
+    await a.record('copilot', { costUsd: 0.25, inputTokens: 2000, outputTokens: 20 }, at(16));
+    await a.record('claudeCode', { costUsd: 0.5, inputTokens: 3000, cacheReadTokens: 2500, cacheWriteTokens: 400, outputTokens: 30 }, at(17));
+    await a.record('claudeAgent', { inputTokens: 4000, cacheReadTokens: 500, outputTokens: 40 }, at(17));
+    assert.equal(changes, 4);
+    const s = a.summary(at(17));
+    assert.deepEqual(s.today, { usd: 0.5, requests: 2, unpriced: 1, inputTokens: 7000, cacheReadTokens: 3000, cacheWriteTokens: 400, outputTokens: 70 });
+    assert.equal(s.month.usd, 0.75);
+    assert.equal(s.month.requests, 3);
+    assert.equal(s.total.usd, 2.25);
+    assert.equal(s.session.requests, 4);
+    assert.equal(s.since, at(30, 10));
+    assert.deepEqual(s.sources.map((x) => [x.source, x.total.requests, x.today.requests]), [['copilot', 2, 0], ['claudeAgent', 1, 1], ['claudeCode', 1, 1]]);
+
+    const b = new CostTracker(store);
+    assert.equal(b.summary(at(17)).total.requests, 0, 'a new window has loaded nothing yet');
+    const writes = store.writes;
+    await b.update(() => false, at(17));
+    assert.equal(store.writes, writes, 'a look that changes nothing does not write');
+    assert.equal(b.summary(at(17)).total.usd, 2.25);
+    assert.equal(b.summary(at(17)).session.requests, 0, 'earlier usage is not part of this window');
+    await b.record('test', { costUsd: 0.01 }, at(17));
+    assert.equal(b.summary(at(17)).session.requests, 1);
+    await a.update(() => false, at(17));
+    assert.equal(a.summary(at(17)).session.requests, 5, 'usage from another window shows up after a look');
+
+    await b.reset(at(18));
+    assert.equal(b.summary(at(18)).total.requests, 0);
+    assert.equal(b.summary(at(18)).session.requests, 0);
+    assert.equal(b.summary(at(18)).since, at(18));
+    await b.record('copilot', { costUsd: 1 }, at(18));
+    assert.equal(b.summary(at(18)).session.requests, 1);
+    await a.update(() => false, at(18));
+    assert.equal(a.summary(at(18)).session.requests, 1, 'a reset in another window restarts the count here too');
+  });
+
+  it('ignores damaged or outdated stored values, keeps about two months of days and reports store errors', async () => {
+    const damaged = {
+      version: 2,
+      total: { copilot: { usd: 'x', requests: -3 }, bogus: { usd: 9 } },
+      days: { nonsense: { copilot: { usd: 5 } }, '2026-12-01': null },
+      logs: { files: { a: { offset: -1 }, b: { offset: 5, recent: ['m', 7] } } },
+    };
+    const parsed = parseCostState(damaged, 5);
+    assert.deepEqual(parsed.total, { copilot: { usd: 0, requests: 0, unpriced: 0, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 } });
+    assert.deepEqual(parsed.days, { '2026-12-01': {} });
+    assert.deepEqual(parsed.logs, { scannedAt: 5, files: { b: { offset: 5, recent: ['m'] } } });
+    assert.deepEqual(parseCostState({ version: 1, total: { usd: 3 } }, 9), { version: 2, since: 9, total: {}, days: {}, logs: { scannedAt: 9, files: {} } });
+
+    const store = memoryStore(damaged);
+    const tracker = new CostTracker(store);
+    const start = new Date(2026, 0, 1, 12).getTime();
+    for (let i = 0; i < 100; i++) await tracker.record('copilot', { costUsd: 1 }, start + i * 86_400_000);
+    const state = store.raw as { days: Record<string, unknown>; total: { copilot: { usd: number } } };
+    assert.equal(Object.keys(state.days).length, 62);
+    assert.equal(state.total.copilot.usd, 100);
+    assert.equal(dayKey(new Date(2026, 0, 5, 23, 59).getTime()), '2026-01-05');
+
+    const errors: unknown[] = [];
+    const failing = new CostTracker({ update: async () => Promise.reject(new Error('disk full')) }, undefined, (err) => errors.push(err));
+    await failing.record('copilot', { costUsd: 1 });
+    assert.match(String(errors[0]), /disk full/);
+    assert.equal(failing.summary().total.requests, 0);
+  });
+
+  it('words costs for the status view and the tooltip', () => {
+    assert.equal(formatUsd(0), '$0.00');
+    assert.equal(formatUsd(0.004), '<$0.01');
+    assert.equal(formatUsd(12.345), '$12.35');
+    const empty = { usd: 0, requests: 0, unpriced: 0, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
+    assert.equal(describeCostBucket(empty), 'no requests yet');
+    assert.equal(
+      describeCostBucket({ ...empty, usd: 3.2, requests: 2, unpriced: 1, inputTokens: 1_250_000, cacheReadTokens: 900_000, outputTokens: 4_600 }),
+      '$3.20, 2 requests, 1,250,000 input (900,000 cached) / 4,600 output tokens, 1 not priced (unknown model)',
+    );
+    assert.equal(describeCostBucket({ ...empty, usd: 1, requests: 1, inputTokens: 500, outputTokens: 20 }), '$1.00, 1 request, 500 input / 20 output tokens');
+    const last = { at: 0, model: 'claude-opus-5-5', requestedSpeed: 'fast', observedSpeed: 'fast', inputTokens: 12_345, cacheReadTokens: 12_000, cacheWriteTokens: 300, outputTokens: 678, costUsd: 0.123 } as const;
+    assert.match(describeLastRequest(last) ?? '', /12,345 input \/ 678 output tokens, about \$0\.12$/);
+    const bucket = (usd: number) => ({ ...empty, usd, requests: 1, inputTokens: 1_000 * usd, outputTokens: 10 * usd });
+    const claudeCode = { source: 'claudeCode', today: bucket(2), month: bucket(3), total: bucket(4) } as const;
+    const idle = { source: 'test', today: empty, month: empty, total: bucket(1) } as const;
+    assert.equal(describeSourceCost(claudeCode), 'today $2.00, this month $3.00, total $4.00 (1 request)');
+    const summary = { session: bucket(1), today: bucket(2), month: bucket(3), total: { ...bucket(4), cacheReadTokens: 1_234, unpriced: 1 }, since: 0, sources: [claudeCode, idle] };
+    const md = buildTooltipMarkdown({ kind: 'fast' }, undefined, undefined, summary);
+    assert.match(md, /\*\*Estimated cost:\*\* today \$2\\\.00, this month \$3\\\.00, this session \$1\\\.00/);
+
+    const table = buildCostTooltipMarkdown(summary, last);
+    assert.match(table, /\| \| Cost \| Requests \| Input \| Cache read \| Cache write \| Output \|/);
+    assert.match(table, /\| Last Copilot Chat request \| \$0\\\.12 \| 1 \| 12,345 \| 12,000 \| 300 \| 678 \|/);
+    assert.match(table, /\| Since this window opened \| \$1\\\.00 \| 1 \| 1,000 \| 0 \| 0 \| 10 \|/);
+    assert.match(table, /\| Today \| \$2\\\.00 \| 1 \| 2,000 \| 0 \| 0 \| 20 \|/);
+    assert.match(table, /\| Today: Claude Code \| \$2\\\.00 \| 1 \| 2,000 \| 0 \| 0 \| 20 \|/);
+    assert.doesNotMatch(table, /Today: Test and benchmark/, 'sources without requests today get no row');
+    assert.match(table, /\| Since .* \| \$4\\\.00 \| 1 \| 4,000 \| 1,234 \| 0 \| 40 \|/);
+    assert.match(table, /1 request\(s\) from a model without a known price/);
+    assert.match(buildCostTooltipMarkdown({ session: empty, today: empty, month: empty, total: empty, since: 0, sources: [] }, undefined), /No requests counted yet/);
   });
 });
 

@@ -1,5 +1,6 @@
 // Human-readable status of both halves, shared by the status bar tooltip and the status view.
 // VS Code-free so the wording can be unit-tested.
+import type { CostBucket, CostSource, CostSummary, SourceCost } from './costTracker';
 import { API_MODEL, type LastRequestInfo, type SpeedState } from './provider/types';
 import type { ShimStatus } from './shim';
 
@@ -25,10 +26,46 @@ export function describeLastRequest(info: LastRequestInfo | undefined): string |
   if (!info) return undefined;
   const parts = [`${clock(info.at)}: requested ${info.requestedSpeed}, served ${info.observedSpeed ?? 'unknown'}`];
   // After a refusal fallback (including sticky routing) another model answers at its own speed and price.
-  if (info.model && !info.model.startsWith(API_MODEL)) parts.push(`answered by ${info.model}`);
-  if (info.outputTokens !== undefined) parts.push(`${info.outputTokens} output tokens`);
+  if (info.model && !info.model.startsWith(info.requestedModel ?? API_MODEL)) parts.push(`answered by ${info.model}`);
+  if (info.outputTokens !== undefined) {
+    const input = info.inputTokens !== undefined ? `${formatCount(info.inputTokens)} input / ` : '';
+    parts.push(`${input}${formatCount(info.outputTokens)} output tokens`);
+  }
   if (info.tokensPerSecond !== undefined) parts.push(`${info.tokensPerSecond.toFixed(1)} tokens/s`);
+  if (info.costUsd !== undefined) parts.push(`about ${formatUsd(info.costUsd)}`);
   return parts.join(', ');
+}
+
+export function formatUsd(usd: number): string {
+  return usd > 0 && usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`;
+}
+
+function formatCount(n: number): string {
+  return n.toLocaleString('en-US');
+}
+
+export function describeCostBucket(bucket: CostBucket): string {
+  if (bucket.requests === 0) return 'no requests yet';
+  const cached = bucket.cacheReadTokens > 0 ? ` (${formatCount(bucket.cacheReadTokens)} cached)` : '';
+  const parts = [
+    formatUsd(bucket.usd),
+    `${bucket.requests} request${bucket.requests === 1 ? '' : 's'}`,
+    `${formatCount(bucket.inputTokens)} input${cached} / ${formatCount(bucket.outputTokens)} output tokens`,
+  ];
+  if (bucket.unpriced > 0) parts.push(`${bucket.unpriced} not priced (unknown model)`);
+  return parts.join(', ');
+}
+
+export const COST_SOURCE_LABELS: Record<CostSource, string> = {
+  copilot: 'Copilot Chat',
+  claudeAgent: 'Claude agent',
+  claudeCode: 'Claude Code',
+  test: 'Test and benchmark',
+};
+
+export function describeSourceCost(s: SourceCost): string {
+  const requests = `${formatCount(s.total.requests)} request${s.total.requests === 1 ? '' : 's'}`;
+  return `today ${formatUsd(s.today.usd)}, this month ${formatUsd(s.month.usd)}, total ${formatUsd(s.total.usd)} (${requests})`;
 }
 
 export function describeShimState(status: ShimStatus): string {
@@ -82,14 +119,63 @@ export function escapeMarkdown(text: string): string {
   return text.replace(/[\\`*_{}[\]()#+\-.!|<>]/g, '\\$&');
 }
 
-export function buildTooltipMarkdown(speed: SpeedState, last: LastRequestInfo | undefined, shim: ShimStatus | undefined): string {
+export function buildTooltipMarkdown(
+  speed: SpeedState,
+  last: LastRequestInfo | undefined,
+  shim: ShimStatus | undefined,
+  cost?: CostSummary,
+): string {
   const lines: string[] = ['**Fast Opus**', '', `**Copilot Chat:** ${escapeMarkdown(describeSpeedState(speed))}`];
   const lastText = describeLastRequest(last);
   if (lastText) lines.push('', `Last request ${escapeMarkdown(lastText)}`);
+  if (cost && cost.total.requests > 0) {
+    lines.push(
+      '',
+      `**Estimated cost:** today ${escapeMarkdown(formatUsd(cost.today.usd))}, this month ${escapeMarkdown(formatUsd(cost.month.usd))}, ` +
+        `this session ${escapeMarkdown(formatUsd(cost.session.usd))}`,
+    );
+  }
   lines.push('', `**Claude agent:** ${shim ? escapeMarkdown(describeShimState(shim)) : 'checking...'}`);
   const activity = shim ? describeShimActivity(shim) : undefined;
   if (activity) lines.push('', escapeMarkdown(activity));
   for (const problem of shim?.problems ?? []) lines.push('', `$(warning) ${escapeMarkdown(problem)}`);
   lines.push('', 'Click for status and actions.');
+  return lines.join('\n');
+}
+
+/** Tooltip of the cost status bar item: a table of cost and token counts per period. */
+export function buildCostTooltipMarkdown(cost: CostSummary, last: LastRequestInfo | undefined): string {
+  const lines: string[] = ['**Fast Opus estimated cost**', ''];
+  if (cost.total.requests === 0 && !last) {
+    lines.push('No requests counted yet.');
+  } else {
+    const row = (label: string, usd: string, requests: number, input: number, cacheRead: number, cacheWrite: number, output: number): string =>
+      `| ${escapeMarkdown(label)} | ${escapeMarkdown(usd)} | ${[requests, input, cacheRead, cacheWrite, output].map(formatCount).join(' | ')} |`;
+    const bucketRow = (label: string, b: CostBucket): string =>
+      row(label, formatUsd(b.usd), b.requests, b.inputTokens, b.cacheReadTokens, b.cacheWriteTokens, b.outputTokens);
+    lines.push('| | Cost | Requests | Input | Cache read | Cache write | Output |', '|:--|--:|--:|--:|--:|--:|--:|');
+    if (last) {
+      const usd = last.costUsd !== undefined ? formatUsd(last.costUsd) : 'not priced';
+      lines.push(row('Last Copilot Chat request', usd, 1, last.inputTokens ?? 0, last.cacheReadTokens ?? 0, last.cacheWriteTokens ?? 0, last.outputTokens ?? 0));
+    }
+    lines.push(bucketRow('Since this window opened', cost.session), bucketRow('Today', cost.today));
+    for (const s of cost.sources) {
+      if (s.today.requests > 0) lines.push(bucketRow(`Today: ${COST_SOURCE_LABELS[s.source]}`, s.today));
+    }
+    lines.push(
+      bucketRow('This month', cost.month),
+      bucketRow(`Since ${new Date(cost.since).toLocaleDateString()}`, cost.total),
+      '',
+      'Token counts; Input includes cache reads and cache writes.',
+    );
+    if (cost.total.unpriced > 0) lines.push('', `${cost.total.unpriced} request(s) from a model without a known price are not in the cost.`);
+  }
+  lines.push(
+    '',
+    'Counts the Fast Opus models in Copilot Chat, fast-mode requests of the Claude agent and Claude Code (read from their session logs), ' +
+      'and Test Fast Mode and benchmark runs. List prices; your Anthropic invoice is authoritative.',
+    '',
+    'Click for status and actions.',
+  );
   return lines.join('\n');
 }

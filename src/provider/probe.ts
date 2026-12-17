@@ -1,6 +1,7 @@
 // "Test fast mode" and "Benchmark fast vs standard": tiny billed requests that report usage.speed.
 // No `vscode` import.
 import type Anthropic from '@anthropic-ai/sdk';
+import { priceUsage, type PricedUsage } from './pricing';
 import { API_MODEL, type Speed } from './types';
 
 export const PROBE_PROMPT = 'Reply with the single word: OK';
@@ -11,6 +12,20 @@ export interface ProbeResult {
   outputTokens: number;
   ms: number;
   text: string;
+  /** Token usage and estimated cost, for the cost tracker. */
+  cost: PricedUsage;
+}
+
+function messageCost(message: Anthropic.Messages.Message, requested: Speed): PricedUsage {
+  const usage = message.usage;
+  return priceUsage({
+    model: message.model,
+    speed: usage.speed ?? requested,
+    inputTokens: usage.input_tokens,
+    cacheReadTokens: usage.cache_read_input_tokens ?? 0,
+    cacheCreationTokens: usage.cache_creation_input_tokens ?? 0,
+    outputTokens: usage.output_tokens,
+  });
 }
 
 /** Always asks for fast with no retries and no fallback, so the result reflects fast mode itself. */
@@ -29,7 +44,13 @@ export async function runFastProbe(client: Anthropic, signal?: AbortSignal, now:
   );
   const message = await stream.finalMessage();
   const text = message.content.map((b) => (b.type === 'text' ? b.text : '')).join('');
-  return { observedSpeed: message.usage.speed ?? null, outputTokens: message.usage.output_tokens, ms: now() - started, text };
+  return {
+    observedSpeed: message.usage.speed ?? null,
+    outputTokens: message.usage.output_tokens,
+    ms: now() - started,
+    text,
+    cost: messageCost(message, 'fast'),
+  };
 }
 
 /** Long enough that generation, not time to first token, dominates (~800 output tokens). */
@@ -48,6 +69,8 @@ export interface BenchmarkRun {
   generationMs: number;
   /** Output tokens over generationMs; excludes time to first token. */
   tokensPerSecond: number | undefined;
+  /** Token usage and estimated cost, for the cost tracker. */
+  cost: PricedUsage;
 }
 
 export interface BenchmarkResult {
@@ -87,6 +110,7 @@ async function benchmarkRun(client: Anthropic, speed: Speed, signal: AbortSignal
     timeToFirstTokenMs: first - started,
     generationMs,
     tokensPerSecond: generationMs > 0 ? (outputTokens * 1000) / generationMs : undefined,
+    cost: messageCost(message, speed),
   };
 }
 

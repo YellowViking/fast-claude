@@ -4,6 +4,8 @@ import type { PreparedRequest } from './convert';
 import { API_MODEL, REFUSAL_FALLBACK_BETA, isEffort, type Effort, type Speed } from './types';
 
 export interface RequestSettings {
+  /** Messages API model id; claude-opus-5-5 when absent. */
+  model?: string;
   speed: Speed;
   effort: Effort;
   maxOutputTokens: number;
@@ -21,7 +23,7 @@ export type BuiltRequest =
  */
 export function buildRequest(prepared: PreparedRequest, settings: RequestSettings): BuiltRequest {
   const common = {
-    model: API_MODEL,
+    model: settings.model ?? API_MODEL,
     max_tokens: settings.maxOutputTokens,
     messages: prepared.messages,
     stream: true as const,

@@ -66,6 +66,7 @@ How requests behave:
 - Earlier thinking is never sent back to the model. Opus 5.5 explicitly allows dropping all thinking blocks.
 - `ANTHROPIC_BASE_URL` from the environment is ignored on purpose, so a leftover local proxy cannot capture these requests. Use `fastOpus.baseUrl` (application scope) to point at a gateway. It must be a plain http(s) URL without credentials, query string or fragment.
 - Token counts shown in Copilot are a local estimate. Fast Opus never calls the API to count tokens. Copilot-internal parts and attachments that are not sent cost nothing; a PDF is estimated per page.
+- Each request is added to the [estimated cost](#estimated-cost).
 
 The status bar item **$(zap) Fast Opus** shows the current speed. It reads *Fast Opus (standard)* while requests fall back to standard speed. The item turns yellow then, and also while the Claude agent shim needs a restart (set up, or disabled) or needs attention. Click it for status and actions.
 
@@ -117,6 +118,22 @@ Fast mode engages with only the `fastMode` opt-in. That holds even though the ag
 - **The shim replaces VS Code's own SDK download and integrity check.** Fast Opus checks the same SHA-256, but it now owns the job of keeping the SDK current.
 - **The Claude Code extension does not need this.** It has its own `/fast` command. The shim only affects VS Code's built-in Claude agent.
 
+## Estimated cost
+
+A second status bar item right next to **$(zap) Fast Opus** shows today's estimated cost of fast-model usage on this machine. It counts:
+
+| Source | What is counted |
+| --- | --- |
+| **Copilot Chat** | Every request to a Fast Opus model, at the speed that served it, from the token usage the API reports. |
+| **Claude agent** and **Claude Code** | Requests served in fast mode by VS Code's Claude agent, the Claude Code extension and the Claude Code CLI. Fast Opus reads their token usage from Claude Code's session logs (`~/.claude/projects`, or `projects` in `CLAUDE_CONFIG_DIR`). Standard-speed requests are not counted. |
+| **Test and benchmark** | **Test Fast Mode** and **Benchmark Fast vs Standard** runs. |
+
+- **Prices.** Anthropic's list prices for the model and speed that answered. Cache writes cost 1.25x the input price (2x for the 1-hour cache that Claude Code can use). Cache reads cost 0.05x for Opus 5.5 and 0.025x for Fable 5.2.
+- **Details.** Hover the item for a table of cost, requests and token counts (input, cache read, cache write, output): the last Copilot Chat request, since this window opened, today (also per source), this month, and the total since the last **Reset Estimated Cost**. **Show Status** lists the same totals and each source.
+- **Storage.** Totals are kept in `%LOCALAPPDATA%\fast-opus\cost.json` (on macOS and Linux: `~/.local/share/fast-opus/cost.json`) and shared by all VS Code windows.
+- **Timing.** Claude agent and Claude Code usage shows up within about a minute while a VS Code window is focused, and when a window gets focus. Usage logged before Fast Opus first counted, or before a reset, is not included.
+- **Limits.** It is an estimate, and your Anthropic invoice is authoritative. Claude Code requests are priced at API list prices even when a claude.ai subscription pays for them. Discounts, data-residency surcharges and web search fees are not included.
+
 ## Leftovers from earlier setups
 
 When VS Code starts, Fast Opus looks for leftovers from earlier fast-mode experiments and warns once if it finds any:
@@ -141,6 +158,7 @@ All commands are in the *Fast Opus* category.
 | Show Status | Both halves at a glance, with actions. |
 | Test Fast Mode (Sends One Billed Request) | Asks for confirmation, then reports the served speed and tokens/s. |
 | Benchmark Fast vs Standard (Sends Two Billed Requests) | Asks for confirmation, then compares output tokens/s at both speeds. |
+| Reset Estimated Cost | Asks for confirmation, then clears the estimated cost totals. |
 | Enable Fast Mode for Claude Agent | Sets up the shim and the environment variable (see above). |
 | Disable Fast Mode for Claude Agent | Turns it off for new sessions and removes the environment variable. |
 | Repair Claude Agent Shim | Re-verifies the SDK copy and regenerates the shim. |
@@ -152,8 +170,8 @@ All commands are in the *Fast Opus* category.
 | Setting | Default | |
 | --- | --- | --- |
 | `fastOpus.copilot.effort` | `high` | Default effort. The model picker overrides it per model. |
-| `fastOpus.copilot.maxInputTokens` | `200000` | Context budget advertised to Copilot. Copilot fills prompts up to this size, so it doubles as a cost guard (max 1,000,000). |
-| `fastOpus.copilot.maxOutputTokens` | `64000` | `max_tokens` per request (max 128,000). |
+| `fastOpus.copilot.maxInputTokens` | `1000000` | Context budget of the long-context models such as **Claude Opus 5.5 (Fast, 1M)** (max 1,000,000). The regular models advertise 400,000. Set this to 400,000 or less to hide the long-context models and cap the regular ones. Copilot fills prompts up to the advertised size, so it doubles as a cost guard. |
+| `fastOpus.copilot.maxOutputTokens` | `128000` | `max_tokens` per request (max 128,000). |
 | `fastOpus.copilot.showThinking` | `true` | Stream summarized thinking. |
 | `fastOpus.copilot.showStandardModel` | `false` | Also offer *Claude Opus 5.5 (Standard)*. |
 | `fastOpus.fallbackToStandard` | `true` | Standard-speed retry and cooldown for Copilot requests. |
@@ -202,7 +220,7 @@ npm run package      # builds fast-opus-<version>.vsix
 
 ## Privacy
 
-Your API key is stored only in VS Code's secret storage. It is sent only to the configured API base URL and never written to logs. Log lines and error messages are redacted as a safety net (API keys, `Authorization` and `x-api-key` values including Basic credentials, key/token parameters and URL credentials). Fast Opus collects no telemetry.
+Your API key is stored only in VS Code's secret storage. It is sent only to the configured API base URL and never written to logs. Log lines and error messages are redacted as a safety net (API keys, `Authorization` and `x-api-key` values including Basic credentials, key/token parameters and URL credentials). For the estimated cost, Fast Opus reads token counts, model names and timestamps from Claude Code's session logs; it never changes those logs and stores only totals. Fast Opus collects no telemetry.
 
 ## License
 
