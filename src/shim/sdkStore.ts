@@ -245,7 +245,7 @@ async function isSweepable(full: string, name: string, now: number): Promise<boo
  * because a still-running agent host (it only re-imports after a VS Code restart) may spawn its
  * claude binary. Failures (e.g. a locked claude.exe) are logged and retried on the next GC.
  * Callers hold the store lock; temp dirs younger than a day are left alone anyway, in case a
- * process without the lock (an older Fast Opus) is still writing them.
+ * process without the lock (an older Fast Claude) is still writing them.
  */
 export async function gcStore(home: string, mustKeep: ReadonlySet<string>, log: Logger, maxVersions = 2, now: number = Date.now()): Promise<string[]> {
   const root = storeRootFor(home);

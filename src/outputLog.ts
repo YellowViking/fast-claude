@@ -1,4 +1,4 @@
-// Logger backed by the "Fast Opus" LogOutputChannel. Every line goes through redactSecrets.
+// Logger backed by the "Fast Claude" LogOutputChannel. Every line goes through redactSecrets.
 import type * as vscode from 'vscode';
 import { describeError, type Logger } from './log';
 import { redactSecrets } from './redact';

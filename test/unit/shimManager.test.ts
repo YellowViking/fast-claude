@@ -548,7 +548,7 @@ describe('store races, install registry and fast mode during long operations', (
     assert.equal(installs[keyB].sdkVersion, '2.0.0');
   });
 
-  it('ensureUpToDate regenerates a shim written by another Fast Opus version (e.g. after an upgrade)', async () => {
+  it('ensureUpToDate regenerates a shim written by another Fast Claude version (e.g. after an upgrade)', async () => {
     await writeProduct(f.appRoot, '1.0.0', SHA_A);
     await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
     await f.manager().enable();

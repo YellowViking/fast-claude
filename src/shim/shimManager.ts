@@ -141,7 +141,7 @@ export class ClaudeAgentShimManager {
       const procValue = this.processEnv[SDK_ROOT_ENV_VAR];
       const foreign = [userValue, procValue].find((v) => v && !this.isOurs(v));
       if (foreign) {
-        throw new Error(`${SDK_ROOT_ENV_VAR} is already set to ${foreign} (a developer override). Fast Opus will not replace it; remove it yourself first if you want the Fast Opus shim.`);
+        throw new Error(`${SDK_ROOT_ENV_VAR} is already set to ${foreign} (a developer override). Fast Claude will not replace it; remove it yourself first if you want the Fast Claude shim.`);
       }
       const plan = await this.plan();
       this.desiredFastMode = options.fastMode ?? true;
@@ -213,7 +213,7 @@ export class ClaudeAgentShimManager {
 
   /**
    * On activation, when installed: if product.json's expected SDK version differs from the one
-   * registered for this installation (or the shim/store is damaged, or an older Fast Opus generated
+   * registered for this installation (or the shim/store is damaged, or an older Fast Claude generated
    * it), fetch it and regenerate. Takes effect at the next agent host start. Also GCs unreferenced
    * store versions.
    */
@@ -421,7 +421,7 @@ export class ClaudeAgentShimManager {
     let state: ShimState;
     if ((userValue && !this.isOurs(userValue)) || (procValue && !this.isOurs(procValue))) {
       state = 'foreign-override';
-      problems.push(`${SDK_ROOT_ENV_VAR} points at ${userValue && !this.isOurs(userValue) ? userValue : procValue}, not the Fast Opus shim. Fast Opus leaves it alone.`);
+      problems.push(`${SDK_ROOT_ENV_VAR} points at ${userValue && !this.isOurs(userValue) ? userValue : procValue}, not the Fast Claude shim. Fast Claude leaves it alone.`);
     } else if (envError) {
       state = 'error';
     } else if (procValue) {
@@ -437,7 +437,7 @@ export class ClaudeAgentShimManager {
       const realOk = config !== undefined && record !== undefined && record.sdkPath !== '' && (await pathExists(sdkEntryFor(record.sdkPath)));
       if (!shimOk || !realOk) {
         state = 'error';
-        problems.push('The Fast Opus shim files are missing or damaged, so the Claude agent cannot load its SDK. Run "Fast Opus: Repair Claude Agent Shim".');
+        problems.push('The Fast Claude shim files are missing or damaged, so the Claude agent cannot load its SDK. Run "Fast Claude: Repair Claude Agent Shim".');
       } else if (expectedSdkVersion && record && record.sdkVersion !== expectedSdkVersion) {
         problems.push(`VS Code expects Claude Agent SDK ${expectedSdkVersion} but the shim uses ${record.sdkVersion}. Run Repair (or reload) to update; it applies after a full VS Code restart.`);
       } else if (expectedSha && record && !(await isHealthySdkDir(record.sdkPath, expectedSha, this.target))) {

@@ -137,7 +137,7 @@ describe('dynamic shim (per-installation SDK selection)', () => {
     await generateShim({ shimRoot, sdkRoot: v1, sdkVersion: '1.0.0', extensionVersion: '9', fastMode: true, target: TARGET, storeRoot, installKey: me, install: { sha256: SHA_A, appRoot } });
     let shim = await load(shimRoot);
     assert.equal(shim.__fastOpus.selected.source, 'install');
-    // VS Code updated (product.json now wants 2.0.0) before Fast Opus regenerated the shim.
+    // VS Code updated (product.json now wants 2.0.0) before Fast Claude regenerated the shim.
     await fsp.writeFile(path.join(appRoot, 'product.json'), product('2.0.0', SHA_B));
     shim = await load(shimRoot);
     assert.deepEqual([shim.__fastOpus.selected.source, shim.SDK_VERSION], ['store', '2.0.0']);

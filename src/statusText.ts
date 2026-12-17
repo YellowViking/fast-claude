@@ -71,7 +71,7 @@ export function describeSourceCost(s: SourceCost): string {
 export function describeShimState(status: ShimStatus): string {
   switch (status.state) {
     case 'not-installed':
-      return status.platformSupported ? 'Off (run "Fast Opus: Enable Fast Mode for Claude Agent")' : 'Off';
+      return status.platformSupported ? 'Off (run "Fast Claude: Enable Fast Mode for Claude Agent")' : 'Off';
     case 'pending-restart':
       return 'Set up. Quit VS Code completely and start it again to load it.';
     case 'active':
@@ -97,7 +97,7 @@ export function describeShimActivity(status: ShimStatus): string | undefined {
     const how = a.fastMode ? 'applied' : a.skipped === 'copilot-routed' ? 'not applied (routed through GitHub Copilot)' : 'not applied';
     lines.push(`Last Claude agent call: ${when}, ${a.fn}${a.model ? ` (${a.model})` : ''}, fast mode ${how}`);
     if (a.expectedSdk && a.sdk && a.expectedSdk !== a.sdk) {
-      lines.push(`The agent host loaded Claude Agent SDK ${a.sdk} although VS Code expects ${a.expectedSdk}; the next start after Fast Opus updates the shim fixes this.`);
+      lines.push(`The agent host loaded Claude Agent SDK ${a.sdk} although VS Code expects ${a.expectedSdk}; the next start after Fast Claude updates the shim fixes this.`);
     }
   }
   if (status.state === 'active' && status.agentHostConfirmed === false) {
@@ -125,7 +125,7 @@ export function buildTooltipMarkdown(
   shim: ShimStatus | undefined,
   cost?: CostSummary,
 ): string {
-  const lines: string[] = ['**Fast Opus**', '', `**Copilot Chat:** ${escapeMarkdown(describeSpeedState(speed))}`];
+  const lines: string[] = ['**Fast Claude**', '', `**Copilot Chat:** ${escapeMarkdown(describeSpeedState(speed))}`];
   const lastText = describeLastRequest(last);
   if (lastText) lines.push('', `Last request ${escapeMarkdown(lastText)}`);
   if (cost && cost.total.requests > 0) {
@@ -145,7 +145,7 @@ export function buildTooltipMarkdown(
 
 /** Tooltip of the cost status bar item: a table of cost and token counts per period. */
 export function buildCostTooltipMarkdown(cost: CostSummary, last: LastRequestInfo | undefined): string {
-  const lines: string[] = ['**Fast Opus estimated cost**', ''];
+  const lines: string[] = ['**Fast Claude estimated cost**', ''];
   if (cost.total.requests === 0 && !last) {
     lines.push('No requests counted yet.');
   } else {
@@ -172,7 +172,7 @@ export function buildCostTooltipMarkdown(cost: CostSummary, last: LastRequestInf
   }
   lines.push(
     '',
-    'Counts the Fast Opus models in Copilot Chat, fast-mode requests of the Claude agent and Claude Code (read from their session logs), ' +
+    'Counts the Fast Claude models in Copilot Chat, fast-mode requests of the Claude agent and Claude Code (read from their session logs), ' +
       'and Test Fast Mode and benchmark runs. List prices; your Anthropic invoice is authoritative.',
     '',
     'Click for status and actions.',

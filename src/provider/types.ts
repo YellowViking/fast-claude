@@ -28,7 +28,7 @@ export const API_MODEL = 'claude-opus-5-5';
 export const FABLE_API_MODEL = 'claude-fable-5-2';
 export const DEFAULT_BASE_URL = 'https://api.anthropic.com';
 export const REFUSAL_FALLBACK_BETA = 'server-side-fallback-2026-07-01';
-export const SET_KEY_HINT = 'Run "Fast Opus: Set Anthropic API Key"';
+export const SET_KEY_HINT = 'Run "Fast Claude: Set Anthropic API Key"';
 
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type Effort = (typeof EFFORTS)[number];

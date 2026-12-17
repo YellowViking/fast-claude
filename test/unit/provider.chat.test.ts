@@ -607,7 +607,7 @@ describe('provider cancellation and credentials', () => {
     client = createClient({ apiKey: undefined, baseUrl: mock.url });
     await assert.rejects(turn(), (e: unknown) => {
       const d = describeChatError(e);
-      return d.code === 'no-credentials' && d.message.includes('Run "Fast Opus: Set Anthropic API Key"');
+      return d.code === 'no-credentials' && d.message.includes('Run "Fast Claude: Set Anthropic API Key"');
     });
     assert.equal(mock.requests.length, 0);
   });

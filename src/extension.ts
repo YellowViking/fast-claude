@@ -1,4 +1,4 @@
-// Fast Opus entry point: wires the Copilot provider, the Claude agent shim manager, the status bar,
+// Fast Claude entry point: wires the Copilot provider, the Claude agent shim manager, the status bar,
 // legacy-setup detection and commands, and returns the public API.
 import * as path from 'node:path';
 import * as vscode from 'vscode';
@@ -217,7 +217,7 @@ class FastOpusController implements CommandHost, vscode.Disposable {
   }
 
   dispose(): void {
-    this.lifetime.abort(new Error('Fast Opus is shutting down.'));
+    this.lifetime.abort(new Error('Fast Claude is shutting down.'));
     clearInterval(this.costScanTimer);
     for (const d of this.disposables.splice(0).reverse()) {
       try {
@@ -230,10 +230,10 @@ class FastOpusController implements CommandHost, vscode.Disposable {
 }
 
 export function activate(context: vscode.ExtensionContext): FastOpusApi {
-  const channel = vscode.window.createOutputChannel('Fast Opus', { log: true });
+  const channel = vscode.window.createOutputChannel('Fast Claude', { log: true });
   context.subscriptions.push(channel);
   const log = createOutputLogger(channel);
-  log.info(`Fast Opus ${String((context.extension.packageJSON as { version?: unknown }).version)} activating (VS Code ${vscode.version}).`);
+  log.info(`Fast Claude ${String((context.extension.packageJSON as { version?: unknown }).version)} activating (VS Code ${vscode.version}).`);
 
   const controller = new FastOpusController(context, channel, log);
   context.subscriptions.push(controller);

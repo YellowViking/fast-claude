@@ -1,4 +1,4 @@
-// "$(zap) Fast Opus" status bar item and the estimated-cost item next to it. Click opens the status view.
+// "$(zap) Fast Claude" status bar item and the estimated-cost item next to it. Click opens the status view.
 import * as vscode from 'vscode';
 import type { CostSummary } from './costTracker';
 import type { LastRequestInfo, SpeedState } from './provider/types';
@@ -19,12 +19,12 @@ export class FastOpusStatusBar implements vscode.Disposable {
 
   constructor(private readonly sources: StatusBarSources, command: string) {
     this.item = vscode.window.createStatusBarItem('fastOpus.status', vscode.StatusBarAlignment.Right, 100);
-    this.item.name = 'Fast Opus';
-    this.item.text = '$(zap) Fast Opus';
+    this.item.name = 'Fast Claude';
+    this.item.text = '$(zap) Fast Claude';
     this.item.command = command;
     // Right-aligned items sort by descending priority, so 99 sits directly right of the main item.
     this.costItem = vscode.window.createStatusBarItem('fastOpus.cost', vscode.StatusBarAlignment.Right, 99);
-    this.costItem.name = 'Fast Opus Estimated Cost';
+    this.costItem.name = 'Fast Claude Estimated Cost';
     this.costItem.command = command;
     this.render();
     this.item.show();
@@ -42,7 +42,7 @@ export class FastOpusStatusBar implements vscode.Disposable {
     const severity = statusSeverity(speed, this.shim);
     const cost = this.sources.getCostSummary();
     const last = this.sources.getLastRequestInfo();
-    this.item.text = speed.kind === 'fast' ? '$(zap) Fast Opus' : '$(zap) Fast Opus (standard)';
+    this.item.text = speed.kind === 'fast' ? '$(zap) Fast Claude' : '$(zap) Fast Claude (standard)';
     this.item.backgroundColor = severity === 'warning' ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
     this.item.tooltip = new vscode.MarkdownString(buildTooltipMarkdown(speed, last, this.shim, cost), true);
     this.costItem.text = `$(credit-card) ${formatUsd(cost.today.usd)}`;

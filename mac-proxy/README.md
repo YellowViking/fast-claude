@@ -1,6 +1,6 @@
 # Mac setup: fast mode through a local proxy
 
-This folder is the fast-mode setup that runs on the Mac. It is separate from the Fast Opus extension in
+This folder is the fast-mode setup that runs on the Mac. It is separate from the Fast Claude extension in
 the rest of this repo: it needs no extension, and it also covers the **Claude Code extension and CLI**,
 where `/fast` answers "Fast mode is not available in the Agent SDK".
 
@@ -65,5 +65,5 @@ If every Claude request fails with a connection error, the proxy is down:
 - `bench-models.py [budget_usd] [runs]`: Opus 5.5 vs Fable 5.2, standard vs fast, and both in fast mode
   across effort levels.
 
-Note for the Fast Opus extension: its legacy check flags a loopback `ANTHROPIC_BASE_URL` and extra picker
+Note for the Fast Claude extension: its legacy check flags a loopback `ANTHROPIC_BASE_URL` and extra picker
 rows as leftovers. On a machine that uses this setup, that warning is expected.

@@ -1,17 +1,17 @@
 {
   "name": "fast-opus",
-  "displayName": "Fast Opus",
+  "displayName": "Fast Claude",
   "description": "Claude Opus 5.5 fast mode (speed: \"fast\") for GitHub Copilot Chat and for VS Code's Claude agent (Claude Agent SDK).",
   "version": "0.1.0",
   "publisher": "local",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/YellowViking/fast-opus.git"
+    "url": "https://github.com/YellowViking/fast-claude.git"
   },
-  "homepage": "https://github.com/YellowViking/fast-opus#readme",
+  "homepage": "https://github.com/YellowViking/fast-claude#readme",
   "bugs": {
-    "url": "https://github.com/YellowViking/fast-opus/issues"
+    "url": "https://github.com/YellowViking/fast-claude/issues"
   },
   "private": true,
   "engines": {
@@ -37,68 +37,68 @@
     "languageModelChatProviders": [
       {
         "vendor": "fast-opus",
-        "displayName": "Fast Opus"
+        "displayName": "Fast Claude"
       }
     ],
     "commands": [
       {
         "command": "fastOpus.setApiKey",
         "title": "Set Anthropic API Key",
-        "category": "Fast Opus"
+        "category": "Fast Claude"
       },
       {
         "command": "fastOpus.clearApiKey",
         "title": "Clear Anthropic API Key",
-        "category": "Fast Opus"
+        "category": "Fast Claude"
       },
       {
         "command": "fastOpus.showStatus",
         "title": "Show Status",
-        "category": "Fast Opus"
+        "category": "Fast Claude"
       },
       {
         "command": "fastOpus.claudeAgent.enable",
         "title": "Enable Fast Mode for Claude Agent",
-        "category": "Fast Opus"
+        "category": "Fast Claude"
       },
       {
         "command": "fastOpus.claudeAgent.disable",
         "title": "Disable Fast Mode for Claude Agent",
-        "category": "Fast Opus"
+        "category": "Fast Claude"
       },
       {
         "command": "fastOpus.claudeAgent.repair",
         "title": "Repair Claude Agent Shim",
-        "category": "Fast Opus"
+        "category": "Fast Claude"
       },
       {
         "command": "fastOpus.testFastMode",
         "title": "Test Fast Mode (Sends One Billed Request)",
-        "category": "Fast Opus"
+        "category": "Fast Claude"
       },
       {
         "command": "fastOpus.benchmark",
         "title": "Benchmark Fast vs Standard (Sends Two Billed Requests)",
-        "category": "Fast Opus"
+        "category": "Fast Claude"
       },
       {
         "command": "fastOpus.resetCost",
         "title": "Reset Estimated Cost",
-        "category": "Fast Opus"
+        "category": "Fast Claude"
       },
       {
         "command": "fastOpus.showLog",
         "title": "Show Log",
-        "category": "Fast Opus"
+        "category": "Fast Claude"
       },
       {
         "command": "fastOpus.showLegacyReport",
         "title": "Show Legacy Setup Report",
-        "category": "Fast Opus"
+        "category": "Fast Claude"
       }
     ],
     "configuration": {
-      "title": "Fast Opus",
+      "title": "Fast Claude",
       "properties": {
         "fastOpus.copilot.effort": {
           "type": "string",
@@ -118,7 +118,7 @@
           ],
           "default": "high",
           "scope": "application",
-          "markdownDescription": "Default effort (`output_config.effort`) for the Fast Opus models in Copilot Chat. The model picker's \"configure model\" menu (and an agent session's reasoning effort) overrides it per model. Application scope, so a workspace cannot raise it."
+          "markdownDescription": "Default effort (`output_config.effort`) for the Fast Claude models in Copilot Chat. The model picker's \"configure model\" menu (and an agent session's reasoning effort) overrides it per model. Application scope, so a workspace cannot raise it."
         },
         "fastOpus.copilot.maxInputTokens": {
           "type": "integer",
@@ -172,13 +172,13 @@
           "type": "boolean",
           "default": true,
           "scope": "application",
-          "markdownDescription": "Fast mode for VS Code's built-in Claude agent, once enabled with **Fast Opus: Enable Fast Mode for Claude Agent**. Toggling this applies to Claude agent sessions started afterwards, without a restart; a chat that is already open keeps its mode until you start a new chat."
+          "markdownDescription": "Fast mode for VS Code's built-in Claude agent, once enabled with **Fast Claude: Enable Fast Mode for Claude Agent**. Toggling this applies to Claude agent sessions started afterwards, without a restart; a chat that is already open keeps its mode until you start a new chat."
         },
         "fastOpus.legacyWarnings": {
           "type": "boolean",
           "default": true,
           "scope": "application",
-          "markdownDescription": "Warn once about leftovers from earlier fast-mode setups (duplicate model extensions, local proxies, fast-mode hacks in `~/.claude/settings.json`). Fast Opus only reads these, never changes them."
+          "markdownDescription": "Warn once about leftovers from earlier fast-mode setups (duplicate model extensions, local proxies, fast-mode hacks in `~/.claude/settings.json`). Fast Claude only reads these, never changes them."
         }
       }
     }

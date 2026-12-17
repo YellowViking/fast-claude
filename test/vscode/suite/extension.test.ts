@@ -23,7 +23,7 @@ async function waitFor<T>(what: string, fn: () => Promise<T | undefined>, timeou
 }
 
 async function fastModel(): Promise<vscode.LanguageModelChat> {
-  return waitFor('the Fast Opus model', async () => {
+  return waitFor('the Fast Claude model', async () => {
     const models = await vscode.lm.selectChatModels({ vendor: 'fast-opus', id: 'claude-opus-5-5-fast' });
     return models[0];
   });
@@ -47,7 +47,7 @@ function token(): vscode.CancellationToken {
   return new vscode.CancellationTokenSource().token;
 }
 
-suite('Fast Opus extension', () => {
+suite('Fast Claude extension', () => {
   let api: FastOpusApi;
 
   suiteSetup(async () => {

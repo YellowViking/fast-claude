@@ -1,4 +1,4 @@
-// Detects setups from earlier fast-mode experiments that conflict with or duplicate Fast Opus.
+// Detects setups from earlier fast-mode experiments that conflict with or duplicate Fast Claude.
 // VS Code-free core (unit-tested); the notification/report UI lives in legacyUi.ts.
 // Read-only: nothing here ever writes the files it inspects. Findings name settings keys and
 // non-secret facts only; values that could be credentials are never copied into a finding.
@@ -17,7 +17,7 @@ export interface LegacyFinding {
   title: string;
   /** Why it matters. Never contains secret values. */
   detail: string;
-  /** Manual cleanup steps. Fast Opus never applies them itself. */
+  /** Manual cleanup steps. Fast Claude never applies them itself. */
   remedy: string;
 }
 
@@ -182,7 +182,7 @@ export function detectClaudeSettingsFindings(file: string, text: string | undefi
         id: 'claude-settings:unparsable',
         severity: 'info',
         title: `${file} could not be parsed`,
-        detail: 'Fast Opus could not check it for earlier fast-mode hacks. Claude Code may also be ignoring it.',
+        detail: 'Fast Claude could not check it for earlier fast-mode hacks. Claude Code may also be ignoring it.',
         remedy: 'Open the file and fix the JSON syntax.',
       },
     ];
@@ -198,7 +198,7 @@ export function detectClaudeSettingsFindings(file: string, text: string | undefi
       title: '`env.CLAUDE_CODE_EXTRA_BODY` sets `speed`',
       detail:
         'Claude Code merges this into every request body for every model and every session (terminal, Claude Code extension, VS Code\'s Claude agent). Models without fast mode reject it, every request is billed at fast-mode prices, and in Copilot-routed agent sessions it is forwarded to GitHub.',
-      remedy: `Remove \`CLAUDE_CODE_EXTRA_BODY\` (or just its \`speed\` field) from the \`env\` block of ${file}. Use "Fast Opus: Enable Fast Mode for Claude Agent" instead, which lets Claude Code decide per model.`,
+      remedy: `Remove \`CLAUDE_CODE_EXTRA_BODY\` (or just its \`speed\` field) from the \`env\` block of ${file}. Use "Fast Claude: Enable Fast Mode for Claude Agent" instead, which lets Claude Code decide per model.`,
     });
   }
 
@@ -236,7 +236,7 @@ export function detectClaudeSettingsFindings(file: string, text: string | undefi
       id: 'claude-settings:skip-fast-mode-checks',
       severity: 'info',
       title: 'Claude Code fast-mode checks are switched off',
-      detail: `${skipKeys.map((k) => `\`env.${k}\``).join(', ')} ${skipKeys.length === 1 ? 'skips' : 'skip'} Claude Code's own fast-mode availability checks in every session that reads these settings (terminal, Claude Code extension, VS Code's Claude agent). Fast Opus does not need them: the agent shim's opt-in is enough.`,
+      detail: `${skipKeys.map((k) => `\`env.${k}\``).join(', ')} ${skipKeys.length === 1 ? 'skips' : 'skip'} Claude Code's own fast-mode availability checks in every session that reads these settings (terminal, Claude Code extension, VS Code's Claude agent). Fast Claude does not need them: the agent shim's opt-in is enough.`,
       remedy: `Remove ${skipKeys.map((k) => `\`${k}\``).join(', ')} from the \`env\` block of ${file} unless you need it for something else.`,
     });
   }
@@ -272,13 +272,13 @@ export function findingsSignature(findings: readonly LegacyFinding[]): string {
 }
 
 export function renderLegacyReport(findings: readonly LegacyFinding[], claudeSettingsPath: string): string {
-  const lines: string[] = ['# Fast Opus: earlier fast-mode setups', ''];
+  const lines: string[] = ['# Fast Claude: earlier fast-mode setups', ''];
   if (findings.length === 0) {
     lines.push('Nothing found. No conflicting extensions are installed and no fast-mode hacks were found in', `\`${claudeSettingsPath}\`.`);
     return lines.join('\n') + '\n';
   }
   lines.push(
-    'Fast Opus found settings or extensions from earlier fast-mode experiments. **Fast Opus never changes these for you.**',
+    'Fast Claude found settings or extensions from earlier fast-mode experiments. **Fast Claude never changes these for you.**',
     'Review each item and clean it up by hand. Back up a file before editing it, and keep the backup somewhere private if it contains an API key.',
     '',
   );

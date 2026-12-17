@@ -47,7 +47,7 @@ export async function notifyLegacyOnce(context: vscode.ExtensionContext, log: Lo
   if (context.globalState.get<string>(NOTIFIED_KEY) === signature) return;
   await context.globalState.update(NOTIFIED_KEY, signature);
   const choice = await vscode.window.showWarningMessage(
-    `Fast Opus found ${warnings.length} leftover${warnings.length === 1 ? '' : 's'} from earlier fast-mode setups (duplicate models, proxies or global Claude Code settings). Fast Opus never changes them for you.`,
+    `Fast Claude found ${warnings.length} leftover${warnings.length === 1 ? '' : 's'} from earlier fast-mode setups (duplicate models, proxies or global Claude Code settings). Fast Claude never changes them for you.`,
     'Show Details',
   );
   if (choice === 'Show Details') await showLegacyReport(log);

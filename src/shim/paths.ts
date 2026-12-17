@@ -2,7 +2,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 /**
- * Per-user data root for Fast Opus: %LOCALAPPDATA%/fast-opus on Windows,
+ * Per-user data root for Fast Claude: %LOCALAPPDATA%/fast-opus on Windows,
  * $XDG_DATA_HOME/fast-opus (default ~/.local/share/fast-opus) elsewhere.
  * Must not depend on VS Code so the uninstall hook can compute it too.
  */

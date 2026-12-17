@@ -1,4 +1,4 @@
-// Claude Code user settings with every hack Fast Opus warns about.
+// Claude Code user settings with every hack Fast Claude warns about.
 {
   /* block comment with a "quoted" word and a // fake line comment */
   "env": {
