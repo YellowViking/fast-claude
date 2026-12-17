@@ -1,0 +1,5 @@
+#!/bin/sh
+# launchd wrapper: gives the job a readable name in System Settings > Login Items.
+launchctl setenv VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT "$HOME/.local/share/vscode-agent-sdk/claude"
+launchctl setenv ANTHROPIC_CUSTOM_MODEL_OPTION claude-fable-5-2
+launchctl setenv ANTHROPIC_CUSTOM_MODEL_OPTION_NAME "Fable 5.2"
