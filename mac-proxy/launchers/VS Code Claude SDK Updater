@@ -1,0 +1,3 @@
+#!/bin/sh
+# launchd wrapper: gives the job a readable name in System Settings > Login Items.
+exec /bin/bash "$HOME/.local/bin/vscode-claude-sdk-update" "$@"

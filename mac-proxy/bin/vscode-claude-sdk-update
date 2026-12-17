@@ -1,0 +1,92 @@
+#!/bin/bash
+# Keeps the Claude Agent SDK that VS Code Insiders' agent host loads (through
+# VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT) on the newest release in the minor line
+# VS Code itself pins. In 0.x a minor bump can break the host, so a release on
+# a newer line is reported, not installed. Installs into a staging dir, checks
+# it, then swaps it in, so a failed update never leaves a broken SDK behind.
+# Scheduled by ~/Library/LaunchAgents/com.buyuchen.vscode-claude-sdk-update.plist.
+set -u
+export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+PKG="@anthropic-ai/claude-agent-sdk"
+ROOT="$HOME/.local/share/vscode-agent-sdk"
+LIVE="$ROOT/claude"
+STAGE="$ROOT/.claude-staging"
+PREV="$ROOT/.claude-prev"
+LOCK="$ROOT/.update.lock"
+PRODUCT="/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/product.json"
+LOG="$HOME/Library/Logs/vscode-claude-sdk-update.log"
+
+if [ -f "$LOG" ]; then tail -n 400 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; fi
+if [ -t 1 ]; then exec > >(tee -a "$LOG") 2>&1; else exec >>"$LOG" 2>&1; fi
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
+notify() { osascript -e "display notification \"$2\" with title \"$1\"" >/dev/null 2>&1; }
+fail() {
+  log "FAILED: $*"
+  notify "Claude Agent SDK update failed" "$* See ~/Library/Logs/vscode-claude-sdk-update.log"
+  exit 1
+}
+json() { node -p "require(process.argv[1]).$2 ?? ''" "$1" 2>/dev/null; }
+newer() { # is $1 a higher x.y.z than $2?
+  node -e 'const [a, b] = process.argv.slice(1).map(v => v.split(".").map(Number));
+    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) process.exit(a[i] > b[i] ? 0 : 1);
+    process.exit(1)' "$1" "$2"
+}
+
+mkdir -p "$ROOT"
+find "$LOCK" -maxdepth 0 -mmin +60 -exec rmdir {} \; 2>/dev/null # left by a killed run
+mkdir "$LOCK" 2>/dev/null || { log "another update is running; skipping"; exit 0; }
+trap 'rm -rf "$STAGE"; rmdir "$LOCK"' EXIT
+
+# Refresh the model picker (all API models + newest Fable) on every run, even when the SDK is current.
+"$HOME/.local/bin/claude-model-list-sync" || log "model list sync failed (SDK update continues)"
+
+pin=$(json "$PRODUCT" 'agentSdks?.claude?.version')
+[ -n "$pin" ] || fail "Couldn't read VS Code's pinned SDK version."
+installed=$(json "$LIVE/node_modules/$PKG/package.json" version)
+
+versions=$(npm view "$PKG" versions --json 2>/dev/null) || { log "registry unreachable; retrying next run"; exit 0; }
+res=$(printf '%s' "$versions" | node -e '
+  const line = process.argv[1].split(".").slice(0, 2).join(".") + ".";
+  const key = v => v.split(".").map(Number);
+  const cmp = (a, b) => { const x = key(a), y = key(b); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; };
+  const all = [].concat(JSON.parse(require("fs").readFileSync(0, "utf8")))
+    .filter(v => /^\d+\.\d+\.\d+$/.test(v)).sort(cmp);
+  console.log(all.filter(v => v.startsWith(line)).pop() || "-", all.pop());
+' "$pin") || fail "Couldn't parse the npm version list."
+target=${res% *}
+newest=${res#* }
+[ "$target" != "-" ] || fail "npm has no release in VS Code's ${pin%.*} line."
+
+if [ "$newest" != "$target" ] && [ "$(cat "$ROOT/.held-back" 2>/dev/null)" != "$newest" ]; then
+  log "$newest is out, but VS Code pins the ${pin%.*} line; holding at $target"
+  notify "Claude Agent SDK held back" "$newest is out, but VS Code Insiders still pins ${pin%.*}.x. Staying on $target."
+  echo "$newest" > "$ROOT/.held-back"
+fi
+
+if [ -n "$installed" ] && ! newer "$target" "$installed"; then
+  log "up to date: $installed (VS Code pins $pin, npm newest $newest)"
+  exit 0
+fi
+
+rm -rf "$STAGE" "$PREV"
+mkdir -p "$STAGE"
+printf '{"private":true,"dependencies":{"%s":"%s"}}\n' "$PKG" "$target" > "$STAGE/package.json"
+(cd "$STAGE" && npm install --no-audit --no-fund --loglevel=error) || fail "npm install $target failed."
+
+got=$(json "$STAGE/node_modules/$PKG/package.json" version)
+cc=$(json "$STAGE/node_modules/$PKG/package.json" claudeCodeVersion)
+ran=$("$STAGE/node_modules/$PKG-darwin-arm64/claude" --version 2>/dev/null)
+[ "$got" = "$target" ] || fail "Staged SDK is '$got', expected $target."
+case "$ran" in "$cc "*) ;; *) fail "Staged CLI reports '$ran', expected $cc." ;; esac
+
+if [ -d "$LIVE" ]; then mv "$LIVE" "$PREV" || fail "Couldn't move the old SDK aside."; fi
+if ! mv "$STAGE" "$LIVE"; then
+  [ -d "$PREV" ] && mv "$PREV" "$LIVE"
+  fail "Couldn't swap in $target; kept ${installed:-nothing}."
+fi
+rm -rf "$PREV"
+
+log "updated ${installed:-none} -> $target (Claude Code $cc)"
+notify "Claude Agent SDK updated" "${installed:-none} → $target. Quit VS Code Insiders (Cmd+Q) and reopen to load it."

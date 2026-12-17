@@ -1,11 +1,20 @@
 # Fast Opus
 
-Fast Opus is a VS Code extension that brings **Claude Opus 5.5 fast mode** (`speed: "fast"`, up to about 2.5x faster output) to GitHub Copilot Chat and to VS Code's built-in Claude agent. In Copilot Chat it adds a **Claude Opus 5.5 (Fast)** model that calls the Anthropic Messages API directly with your own API key. For the Claude agent, an opt-in shim makes the agent's Claude Agent SDK turn on Claude Code's own fast mode. Claude Code then decides per model whether to send `speed: "fast"` and handles fast-mode rate limits itself. No local proxy is involved. For how it works, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Fast Opus is a VS Code extension that brings **Claude Opus 5.5 fast mode** (`speed: "fast"`, up to about 2.5x faster output) to GitHub Copilot Chat and to VS Code's built-in Claude agent. In Copilot Chat it adds a **Claude Opus 5.5 (Fast)** model that calls the Anthropic Messages API directly with your own API key. For the Claude agent, an opt-in shim makes the agent's Claude Agent SDK turn on Claude Code's own fast mode. Claude Code then decides per model whether to send `speed: "fast"` and handles fast-mode rate limits itself. The extension uses no local proxy. For how it works, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Where | How |
 | --- | --- |
 | **GitHub Copilot Chat** (and any extension that uses `vscode.lm`) | A **Claude Opus 5.5 (Fast)** model that calls the Anthropic Messages API with your API key. |
 | **VS Code's built-in Claude agent** | An opt-in shim around the agent's Claude Agent SDK that turns on Claude Code's own fast mode. |
+
+## Platforms
+
+| Platform | What to use | Models with fast mode |
+| --- | --- | --- |
+| **Windows** | This extension: the Copilot Chat model, plus automatic setup of the Claude agent shim. | Claude Opus 5.5 |
+| **macOS** | The proxy setup in [mac-proxy/](mac-proxy/README.md): a small local proxy plus picker rows. It needs no extension and also covers the Claude Code extension and CLI. The extension's Copilot Chat model works on macOS too; its Claude agent shim needs one manual step there (see [Limits](#limits)). | Claude Opus 5.5, Claude Fable 5.2 |
+
+The two paths are independent. The rest of this README describes the extension; the Mac proxy has its own [README](mac-proxy/README.md).
 
 Fast mode is billed by Anthropic at **$8 / $40 per million input / output tokens**, twice the standard Opus 5.5 price ($4 / $20).
 

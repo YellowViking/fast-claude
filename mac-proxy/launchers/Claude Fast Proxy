@@ -1,0 +1,3 @@
+#!/bin/sh
+# launchd wrapper: gives the job a readable name in System Settings > Login Items.
+exec /opt/homebrew/bin/node "$HOME/.local/share/fast-mode/proxy.mjs" "$@"

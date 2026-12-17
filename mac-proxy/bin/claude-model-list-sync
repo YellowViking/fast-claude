@@ -1,0 +1,73 @@
+#!/usr/bin/env node
+// Keeps the Claude model picker (VS Code agent host + Claude Code) listing every model,
+// so nothing is hand-edited when Anthropic ships one.
+//  1. GET /v1/models -> modelPicker.options in ~/.claude/settings.json (added after the
+//     built-in Opus/Sonnet/Haiku rows). behavesAs = the same family's newest known model,
+//     so the CLI offers IDs newer than itself instead of hiding them.
+//  2. Fable is not in /v1/models for this key and modelPicker drops Fable rows, so it rides
+//     on ANTHROPIC_CUSTOM_MODEL_OPTION (one slot). Probe the next IDs: a 404
+//     not_found_error = doesn't exist; anything else (incl. a permission error) = exists.
+//     Probes are rejected before inference, so they cost nothing.
+// Run daily by ~/.local/bin/vscode-claude-sdk-update. Cmd+Q VS Code Insiders to pick up changes.
+const fs = require('fs'), os = require('os'), { execFileSync } = require('child_process');
+const HOME = os.homedir();
+const SETTINGS = `${HOME}/.claude/settings.json`;
+// The env job (com.buyuchen.vscode-claude-sdk-env) runs this named launcher, which holds the setenv lines.
+const PLIST = `${HOME}/.local/share/launchers/VS Code Claude SDK Env`;
+const ts = () => { const d = new Date(), z = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}`; };
+const log = m => console.log(`${ts()} [models] ${m}`);
+
+(async () => {
+  const settings = JSON.parse(fs.readFileSync(SETTINGS, 'utf8'));
+  const key = process.env.ANTHROPIC_API_KEY || settings.env?.ANTHROPIC_API_KEY;
+  if (!key) return log('no ANTHROPIC_API_KEY; skipping');
+  const H = { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' };
+
+  // 1. regular models
+  const r = await fetch('https://api.anthropic.com/v1/models?limit=1000', { headers: H });
+  if (!r.ok) return log(`models list HTTP ${r.status}; keeping current list`);
+  const models = (await r.json()).data.sort((a, b) => b.created_at.localeCompare(a.created_at));
+  const family = id => (id.match(/^claude-([a-z]+)-/) || [])[1];
+  const newestOf = {};
+  for (const m of models) newestOf[family(m.id)] ??= m.id;
+  // Models whose fast mode works on this key get a second "fast-<id>" row (not "<id>-fast": VS Code's Claude agent host normalises that back to <id>). The local proxy
+  // (~/.local/share/fast-mode/proxy.mjs, ANTHROPIC_BASE_URL) turns that name into the real
+  // model + "speed":"fast", which the Agent SDK's /fast can't do.
+  const FAST = new Set(['claude-opus-5-5', 'claude-fable-5-2']);
+  const options = models.flatMap(m => {
+    const row = { model: m.id, label: m.display_name || m.id, behavesAs: newestOf[family(m.id)] };
+    return FAST.has(m.id) ? [row, { model: `fast-${m.id}`, label: `${row.label} ⚡ Fast`, behavesAs: m.id }] : [row];
+  });
+  const before = JSON.stringify(settings.modelPicker?.options ?? []);
+  if (before !== JSON.stringify(options)) {
+    settings.modelPicker = { ...(settings.modelPicker || {}), options };
+    const tmp = SETTINGS + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(settings, null, 2) + '\n');
+    fs.renameSync(tmp, SETTINGS);
+    log(`picker now lists ${options.length} models: ${options.map(o => o.label).join(', ')}`);
+  } else log(`picker unchanged (${options.length} models)`);
+
+  // 2. Fable
+  const plist = fs.readFileSync(PLIST, 'utf8');
+  const cur = (plist.match(/ANTHROPIC_CUSTOM_MODEL_OPTION (claude-fable-(\d+)(?:-(\d+))?)/) || []);
+  if (!cur[1]) return log('no Fable option in the env plist; skipping Fable check');
+  const [maj, min] = [Number(cur[2]), Number(cur[3] ?? 0)];
+  const exists = async id => {
+    const p = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: H,
+      body: JSON.stringify({ model: id, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }) });
+    const j = await p.json().catch(() => ({}));
+    if (p.status === 404 && j.error?.type === 'not_found_error') return false;
+    if (p.status >= 500 || p.status === 429) throw new Error(`probe ${id}: HTTP ${p.status}`);
+    return true;
+  };
+  let best = cur[1];
+  for (let n = min + 1; await exists(`claude-fable-${maj}-${n}`); n++) best = `claude-fable-${maj}-${n}`;
+  for (const id of [`claude-fable-${maj + 1}`, `claude-fable-${maj + 1}-1`]) if (await exists(id)) best = id;
+  if (best === cur[1]) return log(`Fable up to date: ${best}`);
+  const name = 'Fable ' + best.replace('claude-fable-', '').replace('-', '.');
+  fs.writeFileSync(PLIST, plist.replace(/claude-fable-[\d-]+/, best).replace(/"Fable [\d.]+"/, `"${name}"`));
+  execFileSync('launchctl', ['setenv', 'ANTHROPIC_CUSTOM_MODEL_OPTION', best]);
+  execFileSync('launchctl', ['setenv', 'ANTHROPIC_CUSTOM_MODEL_OPTION_NAME', name]);
+  log(`Fable ${cur[1]} -> ${best}`);
+  try { execFileSync('osascript', ['-e', `display notification "${cur[1]} → ${best}. Cmd+Q VS Code Insiders to load it." with title "New Fable model"`]); } catch {}
+})().catch(e => { log(`FAILED: ${e.message}`); process.exitCode = 1; });
