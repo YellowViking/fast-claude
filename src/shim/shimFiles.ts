@@ -34,11 +34,22 @@ export const REQUIRED_SDK_EXPORTS = [
 
 /** One VS Code installation (Stable, Insiders, a portable copy) that uses the shared shim. */
 export interface InstallRecord {
-  /** SDK version this installation's product.json expects. */
+  /** SDK version the shim loads for this installation: the one its product.json expects, or a newer one chosen on purpose. */
   sdkVersion: string;
   /** Store copy of that version (contains node_modules/@anthropic-ai/...). */
   sdkPath: string;
-  /** product.json integrity for the target, to verify VS Code's own cache as a fallback. */
+  /**
+   * `.complete` key of the copy at sdkPath when it is a version chosen on purpose
+   * (fastOpus.claudeAgent.sdkVersion, assembled from npm). Absent for VS Code's own version.
+   */
+  marker?: string;
+  /** The fastOpus.claudeAgent.sdkVersion value this record was made for ("latest" or a version). Absent: VS Code's version. */
+  wanted?: string;
+  /** Why the wanted version is not the one in use. */
+  note?: string;
+  /** ISO time the wanted version was last looked up on npm. */
+  checkedAt?: string;
+  /** product.json integrity for the target, to verify VS Code's own version (store copy or VS Code's cache) as a fallback. */
   sha256?: string;
   /** <userData>/agent-host/sdk-cache/claude of this installation (read-only fallback). */
   vscodeCacheRoot?: string;
@@ -67,7 +78,7 @@ export interface ShimActivity {
   skipped?: string;
   /** SDK version the agent host loaded through the shim. */
   sdk?: string;
-  /** The SDK version VS Code expected, when it differed from the loaded one. */
+  /** The SDK version VS Code expected, when it differed from the loaded one (not for a version chosen on purpose). */
   expectedSdk?: string;
 }
 
@@ -121,6 +132,10 @@ function parseInstalls(value: unknown): Record<string, InstallRecord> | undefine
       sdkVersion: r.sdkVersion,
       sdkPath: r.sdkPath,
       seenAt: r.seenAt,
+      ...(typeof r.marker === 'string' ? { marker: r.marker } : {}),
+      ...(typeof r.wanted === 'string' ? { wanted: r.wanted } : {}),
+      ...(typeof r.note === 'string' ? { note: r.note } : {}),
+      ...(typeof r.checkedAt === 'string' ? { checkedAt: r.checkedAt } : {}),
       ...(typeof r.sha256 === 'string' ? { sha256: r.sha256 } : {}),
       ...(typeof r.vscodeCacheRoot === 'string' ? { vscodeCacheRoot: r.vscodeCacheRoot } : {}),
       ...(typeof r.appRoot === 'string' ? { appRoot: r.appRoot } : {}),
@@ -257,7 +272,9 @@ export interface GenerateShimOptions {
   storeRoot?: string;
   /** This installation (default: from process.execPath) and what the shim needs to know about it. */
   installKey?: string;
-  install?: Pick<InstallRecord, 'sha256' | 'vscodeCacheRoot' | 'appRoot'>;
+  install?: Pick<InstallRecord, 'marker' | 'wanted' | 'note' | 'checkedAt' | 'sha256' | 'vscodeCacheRoot' | 'appRoot'>;
+  /** Store copy of VS Code's own version when sdkRoot is another one: the shim may fall back to it, so its exports count too. */
+  fallbackSdkRoot?: string;
   /** The registry so far (default: installs.json); this installation's entry is replaced and stale ones are dropped. */
   installs?: Record<string, InstallRecord>;
   now?: () => number;
@@ -289,9 +306,11 @@ export async function generateShim(o: GenerateShimOptions): Promise<GenerateShim
   let exportNames: string[] | undefined;
   if (own && REQUIRED_SDK_EXPORTS.every((n) => own.includes(n))) {
     const all = new Set(own);
-    for (const record of Object.values(installs)) {
-      if (record.sdkPath === o.sdkRoot) continue;
-      const other = await fsp.readFile(sdkEntryFor(record.sdkPath), 'utf8').then(parseExportNames, () => undefined);
+    const otherRoots = new Set(Object.values(installs).map((record) => record.sdkPath));
+    if (o.fallbackSdkRoot) otherRoots.add(o.fallbackSdkRoot);
+    otherRoots.delete(o.sdkRoot);
+    for (const root of otherRoots) {
+      const other = await fsp.readFile(sdkEntryFor(root), 'utf8').then(parseExportNames, () => undefined);
       for (const n of other ?? []) all.add(n);
     }
     exportNames = [...all].filter((n) => !LOCAL_EXPORTS.has(n)).sort();
@@ -516,30 +535,49 @@ function expectedSdk(install) {
   return undefined;
 }
 
-// Order: this installation's expected version when VS Code moved on before Fast Claude regenerated the
-// shim (a verified store copy, then VS Code's own cache), this installation's copy, VS Code's cache of
-// that version, then any other registered copy. Copies with a sha must carry the matching marker.
+// Negative when a is older than b. Same as compareVersions in npmRegistry.ts.
+function compareVersions(a, b) {
+  const x = a.split('.');
+  const y = b.split('.');
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const m = parseInt(x[i] ?? '0', 10) || 0;
+    const n = parseInt(y[i] ?? '0', 10) || 0;
+    if (m !== n) return m < n ? -1 : 1;
+  }
+  return 0;
+}
+
+// Order: a version this installation chose on purpose (it carries its own marker), while it is newer
+// than the one VS Code expects. Otherwise this installation's expected version when it differs from
+// the registered one, because VS Code moved on before Fast Claude regenerated the shim (a verified
+// store copy, then VS Code's own cache), this installation's copy, VS Code's cache of that version,
+// then any other registered copy. Copies with a sha must carry the matching marker.
 function selectSdk() {
   const key = installKey(process.execPath);
   const own = Object.prototype.hasOwnProperty.call(INSTALLS, key) ? INSTALLS[key] : undefined;
   const install = own || INSTALLS[DEFAULT_INSTALL];
   const expected = expectedSdk(install);
   const candidates = [];
-  if (expected && expected.version !== install.sdkVersion) {
+  const chosen = typeof install.marker === 'string';
+  if (own && chosen && (!expected || compareVersions(install.sdkVersion, expected.version) > 0)) {
+    candidates.push({ root: install.sdkPath, sha: install.marker, version: install.sdkVersion, source: 'chosen' });
+  }
+  if (expected && (chosen || expected.version !== install.sdkVersion)) {
     if (STORE_ROOT !== null) candidates.push({ root: join(STORE_ROOT, expected.version, TARGET), sha: expected.sha, version: expected.version, source: 'store' });
     if (install.vscodeCacheRoot) candidates.push({ root: join(install.vscodeCacheRoot, expected.version, TARGET), sha: expected.sha, version: expected.version, source: 'vscode-cache' });
   }
-  candidates.push({ root: install.sdkPath, version: install.sdkVersion, source: own ? 'install' : 'default' });
-  if (install.vscodeCacheRoot && install.sha256 && TARGET !== null) {
+  candidates.push({ root: install.sdkPath, sha: chosen ? install.marker : undefined, version: install.sdkVersion, source: own ? 'install' : 'default' });
+  if (!chosen && install.vscodeCacheRoot && install.sha256 && TARGET !== null) {
     candidates.push({ root: join(install.vscodeCacheRoot, install.sdkVersion, TARGET), sha: install.sha256, version: install.sdkVersion, source: 'vscode-cache' });
   }
   for (const k of Object.keys(INSTALLS)) {
-    if (INSTALLS[k] !== install) candidates.push({ root: INSTALLS[k].sdkPath, version: INSTALLS[k].sdkVersion, source: 'other-install' });
+    if (INSTALLS[k] !== install) candidates.push({ root: INSTALLS[k].sdkPath, sha: INSTALLS[k].marker, version: INSTALLS[k].sdkVersion, source: 'other-install' });
   }
   const expectedSdkVersion = expected ? expected.version : undefined;
   for (const c of candidates) {
     if ((c.sha === undefined || markerOk(c.root, c.sha)) && hasFiles(c.root)) {
-      return { root: c.root, sdkVersion: c.version, source: c.source, expectedSdkVersion };
+      // A version chosen on purpose is not a mismatch with the one VS Code expects.
+      return { root: c.root, sdkVersion: c.version, source: c.source, expectedSdkVersion: c.source === 'chosen' ? undefined : expectedSdkVersion };
     }
   }
   return { root: install.sdkPath, sdkVersion: install.sdkVersion, source: 'unverified', expectedSdkVersion };
@@ -580,6 +618,7 @@ export function renderDynamicShimModule(o: RenderDynamicShimOptions): string {
       {
         sdkVersion: r.sdkVersion,
         sdkPath: r.sdkPath,
+        ...(r.marker ? { marker: r.marker } : {}),
         ...(r.sha256 ? { sha256: r.sha256 } : {}),
         ...(r.vscodeCacheRoot ? { vscodeCacheRoot: r.vscodeCacheRoot } : {}),
         ...(r.appRoot ? { appRoot: r.appRoot } : {}),

@@ -4,6 +4,9 @@
 // downloading the pinned archive and verifying it against product.json's sha256, exactly as
 // VS Code's AgentSdkDownloader does (tar.x({file, cwd}) into the target dir, no strip, so the
 // archive root holds node_modules/ directly; then `.complete` = "v1:<sha256>\n").
+// A version newer than the one VS Code ships (fastOpus.claudeAgent.sdkVersion) is assembled from the
+// two npm packages instead, each verified against the registry's sha512 integrity value:
+//   <home>/sdk-store/claude/<version>/<target>.npm/{node_modules/..., .complete}
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import * as path from 'node:path';
@@ -18,6 +21,7 @@ import {
   renameWithRetry,
   tempSiblingPath,
 } from './fsUtil';
+import type { NpmSdkRelease } from './npmRegistry';
 import { COMPLETE_MARKER, completeMarkerContent } from './product';
 
 /** Upper bound on the SDK archive (the real one is ~100 MB compressed). */
@@ -31,6 +35,16 @@ export function storeRootFor(home: string): string {
 
 export function storeDirFor(home: string, version: string, target: string): string {
   return path.join(storeRootFor(home), version, target);
+}
+
+/** Store dir of a copy assembled from npm; apart from VS Code's own archive of the same version. */
+export function npmStoreDirFor(home: string, version: string, target: string): string {
+  return path.join(storeRootFor(home), version, `${target}.npm`);
+}
+
+/** The `.complete` key of an npm copy: 64 hex characters derived from both packages' integrity values. */
+export function npmMarkerKey(release: NpmSdkRelease): string {
+  return createHash('sha256').update(`npm\n${release.version}\n${release.sdk.integrity}\n${release.binary.integrity}`).digest('hex');
 }
 
 export function vscodeCacheDirFor(userDataPath: string, version: string, target: string): string {
@@ -89,7 +103,7 @@ export async function isHealthySdkDir(dir: string, sha256: string, target?: stri
   return (await isCompletedSdkDir(dir, sha256)) && (await hasSdkFiles(dir, target));
 }
 
-export type SdkSource = 'store' | 'vscode-cache' | 'download';
+export type SdkSource = 'store' | 'vscode-cache' | 'download' | 'npm';
 
 export interface EnsureSdkOptions {
   home: string;
@@ -116,9 +130,87 @@ export interface EnsureSdkResult {
  * directory meanwhile. A healthy directory is never removed; an unhealthy one is renamed aside before
  * the new copy is moved in, so a reader never sees a half-deleted tree under the real name.
  */
-export async function ensureSdkInStore(o: EnsureSdkOptions): Promise<EnsureSdkResult> {
-  const dir = storeDirFor(o.home, o.version, o.target);
-  if (!o.force && (await isHealthySdkDir(dir, o.sha256, o.target))) {
+export function ensureSdkInStore(o: EnsureSdkOptions): Promise<EnsureSdkResult> {
+  return populateStoreDir({ ...o, dir: storeDirFor(o.home, o.version, o.target), marker: o.sha256 }, async (tmp) => {
+    const vscodeDir = vscodeCacheDirFor(o.userDataPath, o.version, o.target);
+    if (await isCompletedSdkDir(vscodeDir, o.sha256)) {
+      o.progress?.(`Linking Claude Agent SDK ${o.version} from VS Code's cache...`);
+      const r = await linkOrCopyTree(path.join(vscodeDir, 'node_modules'), path.join(tmp, 'node_modules'), o.signal);
+      o.log.info(`[shim] SDK ${o.version}/${o.target} from VS Code cache: ${r.files} files (${r.linked} hard-linked, ${r.copied} copied)`);
+      return 'vscode-cache';
+    }
+    o.progress?.(`Downloading Claude Agent SDK ${o.version} (${o.target})...`);
+    await fsp.mkdir(tmp, { recursive: true });
+    const archive = path.join(tmp, 'sdk.tgz');
+    const actual = (await downloadToFile(o.url, archive, 'sha256', o.fetchImpl, o.signal, o.progress)).toString('hex');
+    if (actual.toLowerCase() !== o.sha256.toLowerCase()) {
+      throw new Error(`SDK archive SHA-256 does not match VS Code's product.json integrity data (expected ${o.sha256}, got ${actual}).`);
+    }
+    o.progress?.('Extracting Claude Agent SDK...');
+    await tar.x({ file: archive, cwd: tmp });
+    if (!(await isDirectory(path.join(tmp, 'node_modules')))) throw new Error('SDK archive is missing a node_modules directory.');
+    await fsp.rm(archive, { force: true });
+    o.log.info(`[shim] SDK ${o.version}/${o.target} downloaded and verified`);
+    return 'download';
+  });
+}
+
+export interface EnsureNpmSdkOptions {
+  home: string;
+  target: string;
+  release: NpmSdkRelease;
+  fetchImpl: typeof fetch;
+  log: Logger;
+  progress?: (msg: string) => void;
+  signal?: AbortSignal;
+  force?: boolean;
+}
+
+/**
+ * The same as ensureSdkInStore for a release from npm: downloads the SDK package and the platform
+ * package, checks each against its sha512 integrity value, and lays them out as VS Code's archive
+ * does. Callers hold the store lock.
+ */
+export function ensureNpmSdkInStore(o: EnsureNpmSdkOptions): Promise<EnsureSdkResult> {
+  const { version } = o.release;
+  return populateStoreDir({ ...o, version, dir: npmStoreDirFor(o.home, version, o.target), marker: npmMarkerKey(o.release) }, async (tmp) => {
+    const packages = [
+      { ref: o.release.sdk, folder: SDK_PACKAGE_SEGMENTS[2] as string },
+      { ref: o.release.binary, folder: `${SDK_PACKAGE_SEGMENTS[2]}-${o.target}` },
+    ];
+    for (const { ref, folder } of packages) {
+      o.progress?.(`Downloading ${ref.name} ${version} from npm...`);
+      const dest = path.join(tmp, SDK_PACKAGE_SEGMENTS[0], SDK_PACKAGE_SEGMENTS[1], folder);
+      await fsp.mkdir(dest, { recursive: true });
+      const archive = path.join(tmp, `${folder}.tgz`);
+      const actual = `sha512-${(await downloadToFile(ref.tarball, archive, 'sha512', o.fetchImpl, o.signal, o.progress)).toString('base64')}`;
+      if (actual !== ref.integrity) throw new Error(`${ref.name} ${version} does not match the sha512 integrity value of the npm registry.`);
+      // npm tarballs keep everything under one top-level folder ("package/").
+      await tar.x({ file: archive, cwd: dest, strip: 1 });
+      await fsp.rm(archive, { force: true });
+      const named = await fsp.readFile(path.join(dest, 'package.json'), 'utf8').then((raw) => JSON.parse(raw) as { name?: unknown; version?: unknown });
+      if (named.name !== ref.name || named.version !== version) throw new Error(`The npm package ${ref.name} ${version} contains ${String(named.name)} ${String(named.version)}.`);
+    }
+    o.log.info(`[shim] SDK ${version}/${o.target} downloaded from npm and verified`);
+    return 'npm';
+  });
+}
+
+interface PopulateOptions {
+  dir: string;
+  /** Key of the `.complete` marker. */
+  marker: string;
+  version: string;
+  target: string;
+  log: Logger;
+  signal?: AbortSignal;
+  force?: boolean;
+}
+
+/** Fills a temp sibling of `dir` with `fill`, checks it, marks it complete and moves it into place. */
+async function populateStoreDir(o: PopulateOptions, fill: (tmp: string) => Promise<SdkSource>): Promise<EnsureSdkResult> {
+  const dir = o.dir;
+  if (!o.force && (await isHealthySdkDir(dir, o.marker, o.target))) {
     o.log.trace(`[shim] SDK ${o.version}/${o.target} already in store`);
     return { dir, source: 'store' };
   }
@@ -126,35 +218,14 @@ export async function ensureSdkInStore(o: EnsureSdkOptions): Promise<EnsureSdkRe
   await fsp.mkdir(path.dirname(dir), { recursive: true });
   const tmp = tempSiblingPath(dir);
   try {
-    let source: SdkSource;
-    const vscodeDir = vscodeCacheDirFor(o.userDataPath, o.version, o.target);
-    if (await isCompletedSdkDir(vscodeDir, o.sha256)) {
-      o.progress?.(`Linking Claude Agent SDK ${o.version} from VS Code's cache...`);
-      const r = await linkOrCopyTree(path.join(vscodeDir, 'node_modules'), path.join(tmp, 'node_modules'), o.signal);
-      o.log.info(`[shim] SDK ${o.version}/${o.target} from VS Code cache: ${r.files} files (${r.linked} hard-linked, ${r.copied} copied)`);
-      source = 'vscode-cache';
-    } else {
-      o.progress?.(`Downloading Claude Agent SDK ${o.version} (${o.target})...`);
-      await fsp.mkdir(tmp, { recursive: true });
-      const archive = path.join(tmp, 'sdk.tgz');
-      const actual = await downloadToFile(o.url, archive, o.fetchImpl, o.signal, o.progress);
-      if (actual.toLowerCase() !== o.sha256.toLowerCase()) {
-        throw new Error(`SDK archive SHA-256 does not match VS Code's product.json integrity data (expected ${o.sha256}, got ${actual}).`);
-      }
-      o.progress?.('Extracting Claude Agent SDK...');
-      await tar.x({ file: archive, cwd: tmp });
-      if (!(await isDirectory(path.join(tmp, 'node_modules')))) throw new Error('SDK archive is missing a node_modules directory.');
-      await fsp.rm(archive, { force: true });
-      o.log.info(`[shim] SDK ${o.version}/${o.target} downloaded and verified`);
-      source = 'download';
-    }
+    const source = await fill(tmp);
     o.signal?.throwIfAborted();
     if (!(await hasSdkFiles(tmp, o.target))) {
       throw new Error(`The Claude Agent SDK copy is incomplete (missing sdk.mjs or ${sdkBinaryName(o.target)}).`);
     }
-    await fsp.writeFile(path.join(tmp, COMPLETE_MARKER), completeMarkerContent(o.sha256));
+    await fsp.writeFile(path.join(tmp, COMPLETE_MARKER), completeMarkerContent(o.marker));
     if (await pathExists(dir)) {
-      if (!o.force && (await isHealthySdkDir(dir, o.sha256, o.target))) {
+      if (!o.force && (await isHealthySdkDir(dir, o.marker, o.target))) {
         // Someone else finished it meanwhile (only possible without the lock); keep theirs.
         await removePath(tmp).catch(() => undefined);
         return { dir, source: 'store' };
@@ -176,19 +247,22 @@ export async function ensureSdkInStore(o: EnsureSdkOptions): Promise<EnsureSdkRe
     return { dir, source };
   } catch (err) {
     await removePath(tmp).catch(() => undefined);
+    // The version directory, when this attempt created it and nothing else is in it.
+    await fsp.rmdir(path.dirname(dir)).catch(() => undefined);
     if (o.signal?.aborted) throw new Error('Claude Agent SDK setup was cancelled.');
     throw err;
   }
 }
 
-/** Streams `url` to `file`, hashing on the way. Returns the lowercase sha256 hex. */
+/** Streams `url` to `file`, hashing on the way. Returns the digest. */
 async function downloadToFile(
   url: string,
   file: string,
+  algorithm: 'sha256' | 'sha512',
   fetchImpl: typeof fetch,
   signal: AbortSignal | undefined,
   progress: ((msg: string) => void) | undefined,
-): Promise<string> {
+): Promise<Buffer> {
   let res: Response;
   try {
     res = await fetchImpl(url, { signal, redirect: 'follow' });
@@ -201,7 +275,7 @@ async function downloadToFile(
   }
   const total = Number(res.headers.get('content-length')) || undefined;
   if (total !== undefined && total > MAX_ARCHIVE_BYTES) throw new Error(`SDK archive is unexpectedly large (${total} bytes).`);
-  const hash = createHash('sha256');
+  const hash = createHash(algorithm);
   const fh = await fsp.open(file, 'w');
   let received = 0;
   let lastReport = 0;
@@ -225,7 +299,7 @@ async function downloadToFile(
   } finally {
     await fh.close();
   }
-  return hash.digest('hex');
+  return hash.digest();
 }
 
 /** Leftover from a replaced copy (always garbage) or a temp dir old enough to be from a dead process. */

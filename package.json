@@ -183,6 +183,14 @@
           "default": true,
           "scope": "application",
           "markdownDescription": "Fast mode for VS Code's built-in Claude agent, once enabled with **Fast Claude: Enable Fast Mode for Claude Agent**. Toggling this applies to Claude agent sessions started afterwards, without a restart; a chat that is already open keeps its mode until you start a new chat."
+        },
+        "fastOpus.claudeAgent.sdkVersion": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "pattern": "^\\s*(latest|\\d+\\.\\d+\\.\\d+)?\\s*$",
+          "patternErrorMessage": "Leave empty, or enter \"latest\" or a version like 0.3.352.",
+          "markdownDescription": "Claude Agent SDK version that VS Code's built-in Claude agent loads through the Fast Claude shim. Empty (default): the version this VS Code ships. `latest` or a version like `0.3.352`: that release from npm (both packages verified against the registry's sha512 values), used only while it is newer than the version VS Code ships; `latest` is looked up once a day. A newer SDK brings a newer Claude Code: with 0.3.352, Fable 5.2 gets fast mode (billed at $16 / $80 per MTok while fast mode for the Claude agent is on) and a 1M context window. VS Code is only tested with the version it ships, so clear this setting if the Claude agent misbehaves. A change downloads about 170 MB and applies after you quit VS Code completely and start it again."
         }
       }
     }

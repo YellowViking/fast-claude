@@ -150,6 +150,7 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 - Non-interactive sessions other than `claude-vscode` get `sdk_opt_in_required` unless `flagSettings.fastMode === true`. That is exactly the opt-in the shim adds.
 - Fast mode also requires a first-party provider (decided by the credential slots, not by the base URL) and `CLAUDE_CODE_DISABLE_FAST_MODE` unset.
 - The model must carry the catalog `fast_mode` capability or contain `opus-4-8`/`opus-5`. Claude Code therefore sends `speed: "fast"` for Opus 5.5 and not for, say, Sonnet.
+- CLI 2.1.352 (SDK 0.3.352, loaded with `fastOpus.claudeAgent.sdkVersion`) also sends `speed: "fast"` for `claude-fable-5-2` and gives it a 1M context window; 2.1.304 reports that model as unrecognized, with 200K and no speed. Opus, Sonnet and Copilot-routed sessions behave the same in both.
 - `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` skips Claude Code's org-level fast-mode availability check, and Claude Code then treats the explicit flag-settings opt-in as sufficient. **No `CLAUDE_CODE_SKIP_*` variables are needed**, and the shim sets none.
 
 **Proxy-mode pass-through.** If the shim added `fastMode` to a Copilot-routed session, the bundled CLI would send `speed: "fast"` to the Copilot proxy, which forwards it to Copilot's API. The shim therefore never touches a session whose `settings.env` has `ANTHROPIC_BASE_URL` or `ANTHROPIC_AUTH_TOKEN`. It passes the options through unchanged and logs `skipped: "copilot-routed"`. The integration test verifies this with the real SDK and CLI.
@@ -161,25 +162,28 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 ```
 <home>/sdk-store/claude/<version>/<target>/node_modules/@anthropic-ai/...   the real SDK
 <home>/sdk-store/claude/<version>/<target>/.complete                         "v1:<sha256>\n", same convention as VS Code
+<home>/sdk-store/claude/<version>/<target>.npm/{node_modules/...,.complete}  a newer version assembled from npm; marker "v1:<npm key>\n"
 <home>/claude-sdk-shim/                                                      the env var points here
 <home>/claude-sdk-shim/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs       generated shim
 <home>/claude-sdk-shim/node_modules/@anthropic-ai/claude-agent-sdk/package.json  {"name":"@anthropic-ai/claude-agent-sdk","version":"<real>+fast-opus","type":"module","main":"sdk.mjs","exports":{".":"./sdk.mjs"}}
 <home>/claude-sdk-shim/fast-opus-shim.json   {"schema":1,"fastMode":true,"sdkVersion":"...","sdkPath":"...","generatedBy":"fast-opus@x.y.z"}
-<home>/claude-sdk-shim/installs.json         {"schema":1,"installs":{"<installKey>":{sdkVersion,sdkPath,sha256,vscodeCacheRoot,appRoot,seenAt}}}
+<home>/claude-sdk-shim/installs.json         {"schema":1,"installs":{"<installKey>":{sdkVersion,sdkPath,marker?,wanted?,note?,checkedAt?,sha256,vscodeCacheRoot,appRoot,seenAt}}}
 <home>/claude-sdk-shim/shim.log              JSON lines written by sdk.mjs, rotated to shim.log.1 above 256 KB
 <home>/store.lock/owner.json                 cross-process lock
 ```
 
 - **Store copy.** The SDK is hard-linked from VS Code's own cache when that cache's `.complete` marker matches the SHA-256 in `product.json`. Files are copied when hard links fail. Otherwise the archive is downloaded from `urlTemplate`, SHA-256-verified (size capped at 1 GB) and extracted. VS Code's cache is only ever read.
+- **npm copy** (`npmRegistry.ts`, `ensureNpmSdkInStore`). For `fastOpus.claudeAgent.sdkVersion` = `latest` or `x.y.z`, `resolveNpmSdk` reads `https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/<spec>` (20 s timeout) and then the manifest of `@anthropic-ai/claude-agent-sdk-<target>` at the same version, which the SDK package must list under `optionalDependencies`. Only release versions (`x.y.z`), tarball URLs on the registry origin and sha512 integrity values are accepted. Both tarballs are downloaded, compared with their sha512, and extracted with `strip: 1` into `node_modules/@anthropic-ai/<package>` of a temp sibling, which gives the layout of VS Code's archive (the real `sdk.mjs` imports only Node built-ins and its own chunks, so the SDK's peer dependencies are not needed). Each `package.json` must name the expected package and version. The marker key is the SHA-256 of `npm\n<version>\n<sdk integrity>\n<binary integrity>`, so a copy made from other tarballs never passes as this release.
 - **`fast-opus-shim.json`** is the live config. `sdkVersion`/`sdkPath` belong to the installation that generated the shim and serve as the default for unknown installations.
-- **`installs.json`** registers every VS Code installation that uses the shared shim. The `installKey` is `dirname(process.execPath)` (lowercased on Windows), or on macOS the `.app` bundle (the extension host and the agent host are different helper apps inside it). Stable, Insiders and portable copies share one env var and one shim root, so each one registers its SDK version. Records not refreshed for 60 days are dropped; a record's `seenAt` is refreshed at most weekly.
-- **`shim.log`** lines: `at`, `fn` (`query`/`startup`/`prewarm`), `model` (sanitized), `fastMode` (applied or not), `skipped` (`copilot-routed`), `sdk` (loaded version) and `expectedSdk` (when it differs from the loaded one).
+- **`installs.json`** registers every VS Code installation that uses the shared shim. The `installKey` is `dirname(process.execPath)` (lowercased on Windows), or on macOS the `.app` bundle (the extension host and the agent host are different helper apps inside it). Stable, Insiders and portable copies share one env var and one shim root, so each one registers its SDK version. Records not refreshed for 60 days are dropped; a record's `seenAt` is refreshed at most weekly. For a version chosen with `fastOpus.claudeAgent.sdkVersion`, `sdkVersion`/`sdkPath` name the npm copy and `marker` is its `.complete` key; `wanted` is the setting the record was made for, `checkedAt` the last npm lookup, and `note` the reason the wanted version is not in use. `sha256` always belongs to the version VS Code ships.
+- **`shim.log`** lines: `at`, `fn` (`query`/`startup`/`prewarm`), `model` (sanitized), `fastMode` (applied or not), `skipped` (`copilot-routed`), `sdk` (loaded version) and `expectedSdk` (when it differs from the loaded one; not for a version chosen on purpose).
 
 ### Generated shim (`shimFiles.ts`)
 
 `sdk.mjs` is ESM with no dependencies beyond Node built-ins. There are two variants:
 
-- **Dynamic** (used when the real `sdk.mjs` ends in one parseable `export { a as b, ... }` list that contains every member the agent host calls). The module embeds the install registry and at load time picks the SDK copy for `installKey(process.execPath)`, then runs `const real = await import(<that copy>)` and `export const { <names> } = real`, where the names are the union of all registered copies' exports. Candidate order:
+- **Dynamic** (used when the real `sdk.mjs` ends in one parseable `export { a as b, ... }` list that contains every member the agent host calls). The module embeds the install registry and at load time picks the SDK copy for `installKey(process.execPath)`, then runs `const real = await import(<that copy>)` and `export const { <names> } = real`, where the names are the union of all registered copies' exports (and of the fallback copy of VS Code's version). Candidate order:
+  0. A version chosen on purpose (this installation's own record has a `marker`), while it is newer than the version the running VS Code's `product.json` expects, or that version is unknown. It must carry its marker. If it does not qualify, the version VS Code expects comes next (step 1) even when the versions are equal.
   1. When the running VS Code's `product.json` (via `process.resourcesPath`, else the recorded `appRoot`) expects a different version than the one registered: a verified copy of that version in the store, then in VS Code's own cache.
   2. This installation's registered store copy.
   3. VS Code's cache of that version.
@@ -228,15 +232,23 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 | `foreign-override` | The env var points somewhere else (a developer override). Fast Claude never touches it. |
 | `error` | The env var could not be read, or the shim/store files the env var depends on are missing or damaged. |
 
-`ShimStatus` also carries `fastMode`, `expectedSdkVersion`, `shimSdkVersion`, `sdkTarget`, `shimRoot`, `lastActivity` (from the `shim.log` tail), `agentHostConfirmed` (`agenthost.log` of this session mentions the shim root, or the shim logged activity after that log was created), `lastSdkSource` (`store` / `vscode-cache` / `download`) and human-readable `problems`.
+`ShimStatus` also carries `fastMode`, `expectedSdkVersion`, `shimSdkVersion`, `sdkTarget`, `shimRoot`, `lastActivity` (from the `shim.log` tail), `agentHostConfirmed` (`agenthost.log` of this session mentions the shim root, or the shim logged activity after that log was created), `wantedSdkVersion` and `sdkChosen` (the shim's version is newer than VS Code's on purpose), `lastSdkSource` (`store` / `vscode-cache` / `download` / `npm`) and human-readable `problems`.
 
 **Operations:**
 
-- `enable(progress?, signal?, { fastMode? })`: refuses on a foreign override, ensures the SDK is in the store, generates the shim, and sets the user env var.
+- `enable(progress?, signal?, { fastMode?, sdkVersion? })`: refuses on a foreign override, ensures the SDK is in the store, generates the shim, and sets the user env var.
 - `disable()`: writes `fastMode: false` immediately (not queued behind a download), aborts any in-flight `enable`/`repair`/`ensureUpToDate`, then unsets the env var only if it points at the shim root.
 - `setFastMode(on)`: live toggle via `fast-opus-shim.json`. It does not wait behind a long operation. Config writes have their own queue (the last request wins), and a shim regenerated afterwards keeps the toggled value.
 - `repair(...)`: re-verifies the store copy, re-populates whatever fails the health check, and regenerates the shim.
-- `ensureUpToDate(...)`: runs on activation when the shim is installed. It regenerates when this installation's registered version differs from `product.json`, its copy is unhealthy, the shim entry is missing, this installation is not registered, or `generatedBy` is another Fast Claude version (so template fixes reach existing installs). Changes apply at the next agent-host start.
+- `ensureUpToDate(...)`: runs on activation and when `fastOpus.claudeAgent.sdkVersion` changes, when the shim is installed. It regenerates when this installation's registered version differs from the one to use, its copy is unhealthy, the shim entry is missing, this installation is not registered, the record was made for another `sdkVersion` setting, an npm lookup is due, or `generatedBy` is another Fast Claude version (so template fixes reach existing installs). Changes apply at the next agent-host start.
+
+**SDK version** (`sdkVersion` option = `fastOpus.claudeAgent.sdkVersion`; without the option the record's `wanted` is kept):
+
+- `''` or a version not newer than `product.json`'s: VS Code's version, no network access to npm.
+- `latest` or a newer `x.y.z`: the store always gets VS Code's version first (the fallback, passed to `generateShim` as `fallbackSdkRoot`). Then the release is resolved and, when newer than VS Code's, put into `<version>/<target>.npm` and registered with its `marker`.
+- npm is asked only when needed: an exact version that is in place is never looked up again; `latest` at most once per 24 h (`checkedAt`); after a failure, after 1 h. `repair` always asks.
+- A registry, download or verification failure never fails the operation. The healthy chosen copy already registered is kept; without one the shim is generated for VS Code's version and the record gets a `note`, which the status reports as a problem.
+- `computeStatus` treats a record with a `marker` and a newer version as chosen: no mismatch problem, health checked against that marker.
 
 **Rules:**
 
@@ -244,7 +256,7 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 - **Cross-process lock** (`lock.ts`). Store population, shim generation (`installs.json` is read-modify-write) and GC run under `<home>/store.lock`. The lock is mkdir-based, with `owner.json` holding pid, hostname, a token and a heartbeat refreshed every 15 s. A waiter breaks the lock when the owner pid on the same host is gone or the heartbeat is older than 2 min, and waits honor the AbortSignal.
 - **Replacing store copies.** Inside the lock the store dir is re-checked. A healthy dir is never removed. An unhealthy one is renamed to `<target>.deleting.<uuid>` before the new copy (populated in a temp sibling dir) is renamed in. `.complete` is written only after `sdk.mjs` and the native binary are present.
 - **Health** = the marker matches, `node_modules` is a directory, and `sdk.mjs` and `node_modules/@anthropic-ai/claude-agent-sdk-<target>/claude(.exe)` exist.
-- **GC** keeps the expected version, this installation's previous version, the config's previous default (a running agent host may still spawn its binary), and every version an installation registered in the last 60 days. Beyond that it keeps the newest others up to 2 versions in total. Temp dirs are swept only when older than 24 h; `.deleting.` dirs always. Failures (such as a locked `claude.exe`) are logged and retried at the next GC.
+- **GC** keeps the expected version, the chosen version (it is this installation's registered one), this installation's previous version, the config's previous default (a running agent host may still spawn its binary), and every version an installation registered in the last 60 days. Beyond that it keeps the newest others up to 2 versions in total. Temp dirs are swept only when older than 24 h; `.deleting.` dirs always. Failures (such as a locked `claude.exe`) are logged and retried at the next GC.
 - All file writes are atomic (temp file, then rename, with retries for transient Windows rename errors).
 
 ### Uninstall hook (`uninstallCore.ts`, `src/uninstall.ts`)
@@ -362,7 +374,8 @@ Verified with the Claude Code extension's CLI 2.1.352 and the agent host's CLI 2
 | `src/shim/index.ts` | Public surface of the shim. |
 | `src/shim/shimManager.ts` | `ClaudeAgentShimManager`: states, enable/disable/repair/upkeep, GC. |
 | `src/shim/shimFiles.ts` | Generated `sdk.mjs` (both variants), `package.json`, config, install registry, activity log parsing. |
-| `src/shim/sdkStore.ts` | Store population (hard link from VS Code's cache or verified download), health checks, GC. |
+| `src/shim/sdkStore.ts` | Store population (hard link from VS Code's cache, verified download, or the two npm packages), health checks, GC. |
+| `src/shim/npmRegistry.ts` | npm registry lookup of a Claude Agent SDK release for `fastOpus.claudeAgent.sdkVersion`, version comparison. |
 | `src/shim/product.ts` | `product.json` `agentSdks.claude`, URL template, `.complete` marker format. |
 | `src/shim/sdkTarget.ts` | Mirror of VS Code's SDK target computation. |
 | `src/shim/envVar.ts` | User environment variable: Windows setter, macOS/Linux manual instructions. |
@@ -402,8 +415,8 @@ Compiled by `tsc` to `out/test/unit` and run with `node --test`.
   - every fallback path (cooldown, short 429 wait, 529, verified speed rejection, no retry after output, spend limits, transient retries, rejected beta, sticky refusal fallback, 403 wording);
   - cancellation and credentials.
 - `provider.fastState.test.ts` covers the state machine.
-- `shimGenerated.test.ts` and `shimDynamic.test.ts` generate shims against a fake SDK in a temp dir, import them, and check fastMode injection for every `settings` form, pass-through of other exports, live toggling, fail-safe pass-through, Copilot-routed sessions, log rotation, `prewarm`, and per-installation SDK selection.
-- `shimManager.test.ts` uses an injected env var and process env. It covers the state machine, the foreign-override refusal, store population (hard links from a fake VS Code cache, marker match and mismatch, download through an injected `fetch` serving a generated tgz, SHA-256 failure), GC, lock races, the install registry, and fastMode during long operations.
+- `shimGenerated.test.ts` and `shimDynamic.test.ts` generate shims against a fake SDK in a temp dir, import them, and check fastMode injection for every `settings` form, pass-through of other exports, live toggling, fail-safe pass-through, Copilot-routed sessions, log rotation, `prewarm`, per-installation SDK selection, and the selection of a version chosen on purpose.
+- `shimManager.test.ts` uses an injected env var and process env. It covers the state machine, the foreign-override refusal, store population (hard links from a fake VS Code cache, marker match and mismatch, download through an injected `fetch` serving a generated tgz, SHA-256 failure), a newer SDK from a fake npm registry (fetch and verify, lookup throttling, fallback to VS Code's version, a tampered package, VS Code catching up, repair), GC, lock races, the install registry, and fastMode during long operations.
 - `shimSupport.test.ts` covers the Windows env var setter (injected `execFile`), manual instructions, the uninstall hook, the API key variable (ownership, foreign values, no key on disk), the SDK target and product helpers.
 - `integration.modules.test.ts` covers config validation, redaction, the exported API, status wording, the Set Up plan and host paths.
 - `claudeCode.proxy.test.ts` runs the proxy on a free port against a scripted upstream: the row rewrite and `speed`, byte-for-byte pass-through of everything else, token counting, header pass-through, the 429/529 retry and cooldown, streaming, client disconnect, the 502 for an unreachable upstream, and telling its own proxy from another program on a port.

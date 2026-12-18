@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as path from 'node:path';
 import { createFastOpusApi } from '../../src/api';
-import { PROVIDER_SETTING_KEYS, baseUrlProblem, normalizeBaseUrl, readClaudeAgentFastMode, readProviderConfig, type ConfigReader } from '../../src/config';
+import { PROVIDER_SETTING_KEYS, baseUrlProblem, normalizeBaseUrl, readClaudeAgentFastMode, readClaudeAgentSdkVersion, readProviderConfig, type ConfigReader } from '../../src/config';
 import { CostTracker, dayKey, parseCostState, type CostStore } from '../../src/costTracker';
 import { userDataPathFromGlobalStorage } from '../../src/hostPaths';
 import { describeOnboardingPlan, hasOnboardingWork, planOnboarding, type OnboardingState } from '../../src/onboarding';
@@ -18,6 +18,7 @@ import {
   describeCostBucket,
   describeKeyEnv,
   describeLastRequest,
+  describeSdkVersions,
   describeShimActivity,
   describeShimState,
   describeSourceCost,
@@ -43,6 +44,10 @@ describe('config', () => {
   it('returns the provider defaults for empty settings', () => {
     assert.deepEqual(readProviderConfig(reader({})), DEFAULT_PROVIDER_CONFIG);
     assert.equal(readClaudeAgentFastMode(reader({})), true);
+    assert.equal(readClaudeAgentSdkVersion(reader({})), '', 'the SDK version VS Code ships');
+    assert.equal(readClaudeAgentSdkVersion(reader({ 'claudeAgent.sdkVersion': ' latest ' })), 'latest');
+    assert.equal(readClaudeAgentSdkVersion(reader({ 'claudeAgent.sdkVersion': '0.3.352' })), '0.3.352');
+    assert.equal(readClaudeAgentSdkVersion(reader({ 'claudeAgent.sdkVersion': '../../x' })), '');
   });
 
   it('reads valid values and rejects or clamps invalid ones', () => {
@@ -156,6 +161,11 @@ describe('status wording', () => {
     assert.match(skipped ?? '', /routed through GitHub Copilot/);
     const mismatch = describeShimActivity(shimStatus({ lastActivity: { at: 'x', fn: 'query', fastMode: true, sdk: '0.3.304', expectedSdk: '0.3.310' } }));
     assert.match(mismatch ?? '', /SDK 0\.3\.304 although VS Code expects 0\.3\.310/);
+    const versions = { shimSdkVersion: '0.3.352', expectedSdkVersion: '0.3.304' };
+    assert.equal(describeSdkVersions(shimStatus({ ...versions, sdkChosen: true, wantedSdkVersion: 'latest' })), 'shim 0.3.352 (setting fastOpus.claudeAgent.sdkVersion = latest), VS Code ships 0.3.304');
+    assert.equal(describeSdkVersions(shimStatus({ shimSdkVersion: '0.3.304', expectedSdkVersion: '0.3.304' })), 'shim 0.3.304, VS Code expects 0.3.304');
+    assert.match(describeSdkVersions(shimStatus({ shimSdkVersion: '0.3.304', expectedSdkVersion: '0.3.304', wantedSdkVersion: '0.3.300' })) ?? '', /nothing newer in use/);
+    assert.equal(describeSdkVersions(shimStatus()), undefined);
     assert.match(describeLastRequest({ at: 0, model: 'claude-opus-4-8', requestedSpeed: 'fast', observedSpeed: 'standard' }) ?? '', /answered by claude-opus-4-8/);
     assert.doesNotMatch(describeLastRequest({ at: 0, model: 'claude-opus-5-5', requestedSpeed: 'fast', observedSpeed: 'fast' }) ?? '', /answered by/);
     const fable = { at: 0, model: 'claude-fable-5-2', requestedModel: 'claude-fable-5-2', requestedSpeed: 'fast', observedSpeed: 'fast' } as const;

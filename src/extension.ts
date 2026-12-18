@@ -13,6 +13,7 @@ import {
   SETTINGS,
   baseUrlProblem,
   readClaudeAgentFastMode,
+  readClaudeAgentSdkVersion,
   readProviderConfig,
 } from './config';
 import { countClaudeUsage, defaultClaudeProjectsDir } from './claudeUsage';
@@ -178,7 +179,10 @@ class FastOpusController implements CommandHost, vscode.Disposable {
         const fastMode = (): boolean => readClaudeAgentFastMode(vscode.workspace.getConfiguration(CONFIG_SECTION));
         const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(BACKGROUND_UPKEEP_TIMEOUT_MS)]);
         try {
-          await this.shim.ensureUpToDate((msg) => this.log.info(`[shim] ${msg}`), signal, { fastMode: fastMode() });
+          await this.shim.ensureUpToDate((msg) => this.log.info(`[shim] ${msg}`), signal, {
+            fastMode: fastMode(),
+            sdkVersion: readClaudeAgentSdkVersion(vscode.workspace.getConfiguration(CONFIG_SECTION)),
+          });
         } finally {
           // After upkeep, so a regenerated config always ends up matching the setting.
           await this.shim.setFastMode(fastMode());
@@ -272,6 +276,45 @@ class FastOpusController implements CommandHost, vscode.Disposable {
       this.statusBar.render();
     }
     if (affects(SETTINGS.claudeAgentFastMode)) void this.applyClaudeAgentFastMode();
+    if (affects(SETTINGS.claudeAgentSdkVersion)) void this.applyClaudeAgentSdkVersion();
+  }
+
+  /** Fetches the SDK version the setting now asks for and regenerates the shim. Every window gets the event; the store lock lets one do the work. */
+  private async applyClaudeAgentSdkVersion(): Promise<void> {
+    try {
+      const before = await this.refreshShimStatus();
+      if (before.state !== 'active' && before.state !== 'pending-restart' && before.state !== 'error') return;
+      const read = (): { fastMode: boolean; sdkVersion: string } => {
+        const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
+        return { fastMode: readClaudeAgentFastMode(config), sdkVersion: readClaudeAgentSdkVersion(config) };
+      };
+      const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(BACKGROUND_UPKEEP_TIMEOUT_MS)]);
+      let result: ShimStatus;
+      try {
+        result = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: 'Fast Claude: Claude Agent SDK' },
+          (progress) => this.shim.ensureUpToDate((message) => progress.report({ message }), signal, read()),
+        );
+      } finally {
+        await this.shim.setFastMode(read().fastMode);
+      }
+      const status = await this.refreshShimStatus();
+      // Only the window that regenerated the shim reports it.
+      if (result.lastSdkSource === undefined) return;
+      const problem = status.problems.join('\n\n');
+      if (status.shimSdkVersion === before.shimSdkVersion) {
+        if (problem) void vscode.window.showWarningMessage(`Fast Claude: ${problem}`);
+        return;
+      }
+      const choice = await vscode.window.showInformationMessage(
+        `Fast Claude: the Claude agent uses Claude Agent SDK ${status.shimSdkVersion ?? '-'} after you quit VS Code completely and start it again.${problem ? ` ${problem}` : ''}`,
+        'Quit VS Code',
+      );
+      if (choice === 'Quit VS Code') await vscode.commands.executeCommand('workbench.action.quit');
+    } catch (err) {
+      if (this.lifetime.signal.aborted) return;
+      this.log.error('Could not apply fastOpus.claudeAgent.sdkVersion to the shim', err);
+    }
   }
 
   private async applyClaudeAgentFastMode(): Promise<void> {

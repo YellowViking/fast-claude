@@ -1,6 +1,7 @@
 // Reads and validates `fastOpus.*` settings. VS Code-free: callers pass a configuration reader, so
 // the validation can be unit-tested and a bad settings.json value can never reach the API.
 import { DEFAULT_PROVIDER_CONFIG, EFFORTS, type Effort, type ProviderConfig } from './provider/types';
+import { normalizeSdkSpec } from './shim/npmRegistry';
 
 export const CONFIG_SECTION = 'fastOpus';
 
@@ -15,6 +16,7 @@ export const SETTINGS = {
   refusalFallback: 'refusalFallback',
   baseUrl: 'baseUrl',
   claudeAgentFastMode: 'claudeAgent.fastMode',
+  claudeAgentSdkVersion: 'claudeAgent.sdkVersion',
 } as const;
 
 /** Settings that change what the provider sends; a change must trigger `ProviderHandle.refresh()`. */
@@ -100,4 +102,9 @@ export function readProviderConfig(reader: ConfigReader): ProviderConfig {
 
 export function readClaudeAgentFastMode(reader: ConfigReader): boolean {
   return readBoolean(reader, SETTINGS.claudeAgentFastMode, true);
+}
+
+/** '' (the Claude Agent SDK version VS Code ships), "latest", or a release version like 0.3.352. Anything else counts as ''. */
+export function readClaudeAgentSdkVersion(reader: ConfigReader): string {
+  return normalizeSdkSpec(reader.get<unknown>(SETTINGS.claudeAgentSdkVersion));
 }

@@ -1,7 +1,7 @@
 // Command handlers and the "Show Status" quick pick.
 import * as vscode from 'vscode';
 import type { ClaudeCodeFastModels, ClaudeCodeStatus } from './claudeCode/fastModels';
-import { CONFIG_SECTION, SETTINGS, readClaudeAgentFastMode, readProviderConfig } from './config';
+import { CONFIG_SECTION, SETTINGS, readClaudeAgentFastMode, readClaudeAgentSdkVersion, readProviderConfig } from './config';
 import type { CostTracker } from './costTracker';
 import { describeError, type Logger } from './log';
 import type { BenchmarkResult, ProviderHandle } from './provider';
@@ -25,6 +25,7 @@ import {
   describeKeyEnv,
   describeLastRequest,
   describeProxyRequest,
+  describeSdkVersions,
   describeShimActivity,
   describeShimState,
   describeSourceCost,
@@ -95,6 +96,7 @@ export function registerCommands(host: CommandHost): vscode.Disposable[] {
 }
 
 const claudeAgentFastModeSetting = (): boolean => readClaudeAgentFastMode(vscode.workspace.getConfiguration(CONFIG_SECTION));
+const claudeAgentSdkVersionSetting = (): string => readClaudeAgentSdkVersion(vscode.workspace.getConfiguration(CONFIG_SECTION));
 
 // --- Copilot provider -------------------------------------------------------------------------
 
@@ -364,7 +366,7 @@ function enableDetail(): string {
 /** Sets up the shim and the environment variable; the caller has already asked for confirmation. */
 async function setUpShim(host: CommandHost): Promise<ShimStatus> {
   await withShimProgress('Fast Claude: setting up the Claude agent shim', (progress, signal) =>
-    host.shim.enable(progress, signal, { fastMode: claudeAgentFastModeSetting() }),
+    host.shim.enable(progress, signal, { fastMode: claudeAgentFastModeSetting(), sdkVersion: claudeAgentSdkVersionSetting() }),
   );
   const status = await host.refreshShimStatus();
   host.log.info(`Claude agent shim enabled: state=${status.state}`);
@@ -430,7 +432,7 @@ async function repairClaudeAgent(host: CommandHost): Promise<void> {
   }
   const fastMode = claudeAgentFastModeSetting();
   const status = await withShimProgress('Fast Claude: repairing the Claude agent shim', (progress, signal) =>
-    host.shim.repair(progress, signal, { fastMode }),
+    host.shim.repair(progress, signal, { fastMode, sdkVersion: claudeAgentSdkVersionSetting() }),
   );
   // The regenerated config must follow the setting (e.g. stay paused).
   await host.shim.setFastMode(fastMode);
@@ -440,7 +442,7 @@ async function repairClaudeAgent(host: CommandHost): Promise<void> {
     await showProblems('Repair finished with remaining problems:', status);
     return;
   }
-  const fetched = status.lastSdkSource === 'download' || status.lastSdkSource === 'vscode-cache';
+  const fetched = status.lastSdkSource === 'download' || status.lastSdkSource === 'vscode-cache' || status.lastSdkSource === 'npm';
   const restart = fetched && status.state === 'active' ? ' A fresh SDK copy was put in place; the Claude agent uses it after VS Code restarts.' : '';
   void vscode.window.showInformationMessage(`Fast Claude: the Claude agent shim was verified and regenerated.${restart}`);
 }
@@ -533,9 +535,8 @@ async function showStatus(host: CommandHost): Promise<void> {
   items.push({ label: '$(key) Key for the Claude agent and Claude Code', description: describeKeyEnv(keyEnv) });
   const activity = describeShimActivity(shim);
   if (activity) items.push({ label: '$(pulse) Activity', description: activity.replace(/\n/g, ' ') });
-  if (shim.shimSdkVersion || shim.expectedSdkVersion) {
-    items.push({ label: '$(package) Claude Agent SDK', description: `shim ${shim.shimSdkVersion ?? '-'}, VS Code expects ${shim.expectedSdkVersion ?? '-'}` });
-  }
+  const sdkVersions = describeSdkVersions(shim);
+  if (sdkVersions) items.push({ label: '$(package) Claude Agent SDK', description: sdkVersions });
   for (const problem of shim.problems) items.push({ label: '$(warning) Problem', detail: problem });
   const installed = shim.state === 'active' || shim.state === 'pending-restart' || shim.state === 'error';
   if ((shim.state === 'not-installed' || shim.state === 'disabled-pending-restart') && shim.sdkTarget) {

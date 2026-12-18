@@ -13,4 +13,5 @@ export { API_KEY_ENV_VAR, ApiKeyEnv } from './apiKeyEnv';
 export type { ApiKeyEnvStatus, ShareResult, UnshareResult } from './apiKeyEnv';
 export { defaultFastOpusHome } from './paths';
 export { computeSdkTarget } from './sdkTarget';
+export { normalizeSdkSpec } from './npmRegistry';
 export type { ShimActivity } from './shimFiles';

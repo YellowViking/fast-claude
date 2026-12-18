@@ -91,6 +91,14 @@ export function describeShimState(status: ShimStatus): string {
   }
 }
 
+/** The SDK version the shim loads next to the one VS Code ships, and what the setting asks for. */
+export function describeSdkVersions(status: ShimStatus): string | undefined {
+  if (!status.shimSdkVersion && !status.expectedSdkVersion) return undefined;
+  const asked = status.wantedSdkVersion ? `setting fastOpus.claudeAgent.sdkVersion = ${status.wantedSdkVersion}` : undefined;
+  if (status.sdkChosen) return `shim ${status.shimSdkVersion ?? '-'} (${asked ?? 'chosen'}), VS Code ships ${status.expectedSdkVersion ?? '-'}`;
+  return `shim ${status.shimSdkVersion ?? '-'}, VS Code expects ${status.expectedSdkVersion ?? '-'}${asked ? ` (${asked}: nothing newer in use)` : ''}`;
+}
+
 /** Whether VS Code's Claude agent and Claude Code's sign-in entry have a key in their environment. */
 export function describeKeyEnv(status: ApiKeyEnvStatus): string {
   const restart = status.inProcess ? '' : ' Quit VS Code completely and start it again to load it.';

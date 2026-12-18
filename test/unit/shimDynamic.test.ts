@@ -151,6 +151,47 @@ describe('dynamic shim (per-installation SDK selection)', () => {
     assert.deepEqual([entry?.sdk, entry?.expectedSdk], ['1.0.0', '2.0.0']);
   });
 
+  it('a version chosen on purpose is loaded while it is newer than VS Code\'s, verified by its own marker', async () => {
+    const base = path.join(tmp, 'case6');
+    const storeRoot = path.join(base, 'store');
+    const shipped = await writeSdk(path.join(storeRoot, '1.0.0', TARGET), '1.0.0', { sha: SHA_A });
+    const chosen = await writeSdk(path.join(storeRoot, '1.5.0', `${TARGET}.npm`), '1.5.0', { sha: SHA_B, extra: 'newInChosen' });
+    const appRoot = path.join(base, 'app');
+    await fsp.mkdir(appRoot, { recursive: true });
+    const product = (version: string, sha: string) => JSON.stringify({ agentSdks: { claude: { version, urlTemplate: 'x', integrityByTarget: { [TARGET]: sha } } } });
+    await fsp.writeFile(path.join(appRoot, 'product.json'), product('1.0.0', SHA_A));
+    const shimRoot = path.join(base, 'shim');
+    await generateShim({
+      shimRoot, sdkRoot: chosen, sdkVersion: '1.5.0', extensionVersion: '9', fastMode: true, target: TARGET, storeRoot, installKey: me,
+      fallbackSdkRoot: shipped,
+      install: { marker: SHA_B, wanted: 'latest', sha256: SHA_A, appRoot },
+    });
+    let shim = await load(shimRoot);
+    assert.deepEqual(shim.__fastOpus.selected, { root: chosen, sdkVersion: '1.5.0', source: 'chosen', expectedSdkVersion: undefined });
+    assert.equal(typeof (shim as unknown as Record<string, unknown>).newInChosen, 'function');
+    await fsp.rm(shimLogPath(shimRoot), { force: true });
+    shim.query({ options: {} });
+    const entry = parseActivityLine((await fsp.readFile(shimLogPath(shimRoot), 'utf8')).trim());
+    assert.deepEqual([entry?.sdk, entry?.expectedSdk], ['1.5.0', undefined], 'not logged as a mismatch');
+
+    // A chosen copy that fails its marker: VS Code's own version instead.
+    await fsp.writeFile(path.join(chosen, '.complete'), 'v1:junk\n');
+    shim = await load(shimRoot);
+    assert.deepEqual([shim.__fastOpus.selected.source, shim.SDK_VERSION], ['store', '1.0.0']);
+    assert.equal((shim as unknown as Record<string, unknown>).newInChosen, undefined, 'an export only the chosen copy has is undefined, not an error');
+    await fsp.writeFile(path.join(chosen, '.complete'), `v1:${SHA_B}\n`);
+
+    // VS Code moved past the chosen version before Fast Claude regenerated the shim: VS Code's wins.
+    await writeSdk(path.join(storeRoot, '2.0.0', TARGET), '2.0.0', { sha: SHA_A });
+    await fsp.writeFile(path.join(appRoot, 'product.json'), product('2.0.0', SHA_A));
+    shim = await load(shimRoot);
+    assert.deepEqual([shim.__fastOpus.selected.source, shim.SDK_VERSION], ['store', '2.0.0']);
+    // Without a copy of VS Code's newer version the chosen one is still better than nothing.
+    await fsp.rm(path.join(storeRoot, '2.0.0'), { recursive: true, force: true });
+    shim = await load(shimRoot);
+    assert.deepEqual([shim.__fastOpus.selected.source, shim.SDK_VERSION, shim.__fastOpus.selected.expectedSdkVersion], ['install', '1.5.0', '2.0.0']);
+  });
+
   it('drops install records not seen for 60 days', async () => {
     const base = path.join(tmp, 'case5');
     const v1 = await writeSdk(path.join(base, 'store', '1.0.0', TARGET), '1.0.0');

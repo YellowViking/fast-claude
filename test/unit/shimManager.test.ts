@@ -9,7 +9,8 @@ import * as tar from 'tar';
 import { createMemoryLogger } from '../../src/log';
 import { ClaudeAgentShimManager, SDK_ROOT_ENV_VAR, ManualEnvVarSetupError, type UserEnvVar } from '../../src/shim';
 import { createManualUserEnvVar } from '../../src/shim/envVar';
-import { gcStore, isCompletedSdkDir, isHealthySdkDir, sdkBinaryFor, storeDirFor, storeRootFor } from '../../src/shim/sdkStore';
+import { compareVersions, normalizeSdkSpec, resolveNpmSdk } from '../../src/shim/npmRegistry';
+import { gcStore, isCompletedSdkDir, isHealthySdkDir, npmStoreDirFor, sdkBinaryFor, sdkEntryFor, storeDirFor, storeRootFor } from '../../src/shim/sdkStore';
 import { installKeyFor, readInstalls, readShimConfig, shimConfigPath, shimEntryFor, shimLogPath, writeShimConfig } from '../../src/shim/shimFiles';
 
 const TARGET = 'win32-x64';
@@ -84,6 +85,68 @@ async function buildTgz(tmp: string, marker: string, withBinary = true): Promise
   await tar.c({ gzip: true, file, cwd: src }, ['node_modules']);
   const bytes = readFileSync(file);
   return { bytes, sha: createHash('sha256').update(bytes).digest('hex') };
+}
+
+const NPM_SDK = '@anthropic-ai/claude-agent-sdk';
+
+/** A .tgz shaped like an npm package (everything under package/) with its registry integrity value. */
+async function buildNpmTgz(tmp: string, name: string, version: string, files: Record<string, string>): Promise<{ bytes: Buffer; integrity: string }> {
+  const src = await fsp.mkdtemp(path.join(tmp, 'npmsrc-'));
+  const pkg = path.join(src, 'package');
+  await fsp.mkdir(pkg);
+  await fsp.writeFile(path.join(pkg, 'package.json'), JSON.stringify({ name, version }));
+  for (const [file, content] of Object.entries(files)) await fsp.writeFile(path.join(pkg, file), content);
+  const file = path.join(src, 'package.tgz');
+  await tar.c({ gzip: true, file, cwd: src }, ['package']);
+  const bytes = readFileSync(file);
+  return { bytes, integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}` };
+}
+
+interface FakeNpm {
+  fetchImpl: typeof fetch;
+  calls: string[];
+  down: boolean;
+  /** Publishes both packages and makes the version "latest". `tamper` serves a platform tarball that differs from its integrity value. */
+  publish(version: string, o?: { tamper?: boolean }): Promise<void>;
+}
+
+function fakeNpm(tmp: string): FakeNpm {
+  const manifests = new Map<string, unknown>();
+  const tarballs = new Map<string, Buffer>();
+  let latest = '';
+  const npm: FakeNpm = {
+    calls: [],
+    down: false,
+    async publish(version, o = {}) {
+      const packages: [string, Record<string, string>][] = [
+        [NPM_SDK, { 'sdk.mjs': `${FAKE_SDK} // npm ${version}` }],
+        [`${NPM_SDK}-${TARGET}`, { 'claude.exe': 'not really a binary' }],
+      ];
+      for (const [name, files] of packages) {
+        const built = await buildNpmTgz(tmp, name, version, files);
+        const tarball = `https://registry.npmjs.org/${name}/-/${name.split('/')[1]}-${version}.tgz`;
+        manifests.set(`${name}@${version}`, {
+          name,
+          version,
+          dist: { tarball, integrity: built.integrity },
+          ...(name === NPM_SDK ? { optionalDependencies: { [`${NPM_SDK}-${TARGET}`]: version, [`${NPM_SDK}-linux-x64`]: version } } : {}),
+        });
+        tarballs.set(tarball, o.tamper && name !== NPM_SDK ? Buffer.concat([built.bytes, Buffer.from('x')]) : built.bytes);
+      }
+      latest = version;
+    },
+    fetchImpl: async (input) => {
+      const url = String(input);
+      npm.calls.push(url);
+      if (npm.down) throw new Error('getaddrinfo ENOTFOUND registry.npmjs.org');
+      const bytes = tarballs.get(url);
+      if (bytes) return new Response(bytes, { status: 200 });
+      const m = /^https:\/\/registry\.npmjs\.org\/(@anthropic-ai\/[^/]+)\/([^/]+)$/.exec(url);
+      const manifest = m ? manifests.get(`${m[1]}@${m[2] === 'latest' ? latest : m[2]}`) : undefined;
+      return manifest ? new Response(JSON.stringify(manifest), { status: 200 }) : new Response('not found', { status: 404 });
+    },
+  };
+  return npm;
 }
 
 async function makeFixture(): Promise<Fixture> {
@@ -389,6 +452,157 @@ describe('SDK store population', () => {
     const s = await m.repair();
     assert.deepEqual(s.problems, []);
     assert.equal(await isCompletedSdkDir(store, SHA_A), true);
+  });
+});
+
+describe('a newer SDK from npm (fastOpus.claudeAgent.sdkVersion)', () => {
+  const HOUR = 60 * 60_000;
+  let f: Fixture;
+  let npm: FakeNpm;
+  let clock = 0;
+  const manager = (): ClaudeAgentShimManager => f.manager({ fetchImpl: npm.fetchImpl, now: () => clock });
+  const record = async (m: ClaudeAgentShimManager) => (await readInstalls(m.shimRoot))[installKeyFor(process.execPath)];
+  const storeVersions = async (): Promise<string[]> => (await fsp.readdir(storeRootFor(f.home))).sort();
+
+  beforeEach(async () => {
+    f = await makeFixture();
+    npm = fakeNpm(f.tmp);
+    clock = Date.now();
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+  });
+
+  it('"latest" newer than VS Code\'s version is fetched, verified and loaded; VS Code\'s version stays as the fallback', async () => {
+    await npm.publish('1.2.0');
+    const m = manager();
+    const progress: string[] = [];
+    const s = await m.enable((msg) => progress.push(msg), undefined, { sdkVersion: 'latest' });
+    assert.deepEqual(
+      [s.state, s.shimSdkVersion, s.expectedSdkVersion, s.sdkChosen, s.wantedSdkVersion, s.lastSdkSource],
+      ['pending-restart', '1.2.0', '1.0.0', true, 'latest', 'npm'],
+    );
+    assert.deepEqual(s.problems, [], 'a version chosen on purpose is not reported as a mismatch');
+    assert.ok(progress.some((p) => /from npm/.test(p)));
+
+    const dir = npmStoreDirFor(f.home, '1.2.0', TARGET);
+    const r = await record(m);
+    assert.deepEqual([r.sdkVersion, r.sdkPath, r.wanted, r.sha256, r.note], ['1.2.0', dir, 'latest', SHA_A, undefined]);
+    assert.match(r.marker ?? '', /^[a-f0-9]{64}$/);
+    assert.equal(await isHealthySdkDir(dir, r.marker as string, TARGET), true);
+    assert.match(readFileSync(sdkEntryFor(dir), 'utf8'), /npm 1\.2\.0/);
+    assert.deepEqual((await fsp.readdir(dir)).sort(), ['.complete', 'node_modules'], 'the downloaded archives are gone');
+    assert.equal(await isHealthySdkDir(storeDirFor(f.home, '1.0.0', TARGET), SHA_A, TARGET), true);
+    assert.deepEqual(await storeVersions(), ['1.0.0', '1.2.0']);
+    assert.equal((await readShimConfig(m.shimRoot))?.sdkPath, dir);
+
+    // The next start does not ask npm again...
+    const calls = npm.calls.length;
+    let again = await m.ensureUpToDate(undefined, undefined, { sdkVersion: 'latest' });
+    assert.deepEqual([npm.calls.length, again.lastSdkSource, again.shimSdkVersion], [calls, undefined, '1.2.0']);
+    // ...nor does one that does not know the setting; a day later "latest" is looked up and followed.
+    f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot;
+    await npm.publish('1.3.0');
+    clock += 25 * HOUR;
+    again = await m.ensureUpToDate();
+    assert.deepEqual([again.shimSdkVersion, again.lastSdkSource, again.problems], ['1.3.0', 'npm', []]);
+    assert.deepEqual(await storeVersions(), ['1.0.0', '1.2.0', '1.3.0'], 'the version in use before stays for a running agent host');
+  });
+
+  it('a version that is not newer than VS Code\'s is not fetched, and clearing the setting returns to VS Code\'s version', async () => {
+    await npm.publish('1.2.0');
+    const m = manager();
+    let s = await m.enable(undefined, undefined, { sdkVersion: '0.9.0' });
+    assert.deepEqual([s.shimSdkVersion, s.sdkChosen, s.wantedSdkVersion, s.problems, npm.calls], ['1.0.0', undefined, '0.9.0', [], []]);
+    s = await m.ensureUpToDate(undefined, undefined, { sdkVersion: '1.2.0' });
+    assert.deepEqual([s.shimSdkVersion, s.sdkChosen, s.wantedSdkVersion], ['1.2.0', true, '1.2.0']);
+    const calls = npm.calls.length;
+    clock += 48 * HOUR;
+    await m.ensureUpToDate(undefined, undefined, { sdkVersion: '1.2.0' });
+    assert.equal(npm.calls.length, calls, 'an exact version that is in place needs no lookup');
+
+    s = await m.ensureUpToDate(undefined, undefined, { sdkVersion: '' });
+    assert.deepEqual([s.shimSdkVersion, s.sdkChosen, s.wantedSdkVersion, s.problems], ['1.0.0', undefined, undefined, []]);
+    const r = await record(m);
+    assert.deepEqual([r.sdkPath, r.marker, r.wanted], [storeDirFor(f.home, '1.0.0', TARGET), undefined, undefined]);
+  });
+
+  it('when npm cannot be reached VS Code\'s version is used and the reason is reported, then retried', async () => {
+    await npm.publish('1.2.0');
+    npm.down = true;
+    const m = manager();
+    let s = await m.enable(undefined, undefined, { sdkVersion: 'latest' });
+    assert.deepEqual([s.state, s.shimSdkVersion, s.sdkChosen], ['pending-restart', '1.0.0', undefined]);
+    assert.equal(s.problems.length, 1);
+    assert.match(s.problems[0], /Claude Agent SDK latest .*could not be fetched from npm: .*ENOTFOUND.*VS Code's own 1\.0\.0/);
+    f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot;
+
+    npm.down = false;
+    const calls = npm.calls.length;
+    s = await m.ensureUpToDate(undefined, undefined, { sdkVersion: 'latest' });
+    assert.deepEqual([npm.calls.length, s.shimSdkVersion], [calls, '1.0.0'], 'not retried on every start');
+    clock += 2 * HOUR;
+    s = await m.ensureUpToDate(undefined, undefined, { sdkVersion: 'latest' });
+    assert.deepEqual([s.shimSdkVersion, s.sdkChosen, s.problems], ['1.2.0', true, []]);
+
+    // A later release that fails verification: the copy in use is kept.
+    await npm.publish('1.4.0', { tamper: true });
+    clock += 25 * HOUR;
+    s = await m.ensureUpToDate(undefined, undefined, { sdkVersion: 'latest' });
+    assert.deepEqual([s.shimSdkVersion, s.sdkChosen, s.problems], ['1.2.0', true, []]);
+    assert.deepEqual(await storeVersions(), ['1.0.0', '1.2.0'], 'nothing of the rejected download is left');
+  });
+
+  it('a package that does not match its integrity value is never used', async () => {
+    await npm.publish('1.4.0', { tamper: true });
+    const s = await manager().enable(undefined, undefined, { sdkVersion: 'latest' });
+    assert.equal(s.shimSdkVersion, '1.0.0');
+    assert.match(s.problems.join('\n'), /does not match the sha512 integrity value/);
+    assert.deepEqual(await storeVersions(), ['1.0.0']);
+  });
+
+  it('the registry lookup accepts only release versions, this platform, and downloads from the registry itself', async () => {
+    await npm.publish('1.5.0');
+    const release = await resolveNpmSdk('latest', TARGET, npm.fetchImpl);
+    assert.deepEqual([release.version, release.sdk.name, release.binary.name], ['1.5.0', NPM_SDK, `${NPM_SDK}-${TARGET}`]);
+    assert.match(release.binary.integrity, /^sha512-/);
+    await assert.rejects(resolveNpmSdk('latest', 'win32-arm64', npm.fetchImpl), /no build for this platform \(win32-arm64\)/);
+    await assert.rejects(resolveNpmSdk('9.9.9', TARGET, npm.fetchImpl), /did not answer .*HTTP 404/);
+    await assert.rejects(resolveNpmSdk('^1.0.0', TARGET, npm.fetchImpl), /not "latest" or a version/);
+    const answer = (manifest: unknown): typeof fetch => async () => new Response(JSON.stringify(manifest), { status: 200 });
+    const dist = { tarball: `https://registry.npmjs.org/${NPM_SDK}/-/x.tgz`, integrity: 'sha512-AAAA' };
+    await assert.rejects(resolveNpmSdk('latest', TARGET, answer({ name: NPM_SDK, version: '1.5.0', dist: { ...dist, tarball: 'https://evil.example/x.tgz' } })), /no usable download address/);
+    await assert.rejects(resolveNpmSdk('latest', TARGET, answer({ name: NPM_SDK, version: '1.5.0', dist: { ...dist, integrity: 'sha1-AAAA' } })), /sha512 integrity value/);
+    await assert.rejects(resolveNpmSdk('latest', TARGET, answer({ name: NPM_SDK, version: '1.5.0-beta.1', dist })), /names no release version/);
+    await assert.rejects(resolveNpmSdk('latest', TARGET, answer({ name: 'something-else', version: '1.5.0', dist })), /names no release version/);
+    assert.deepEqual([compareVersions('0.3.352', '0.3.304'), compareVersions('0.10.0', '0.9.9'), compareVersions('1.0', '1.0.0'), compareVersions('0.3.9', '0.3.10')], [1, 1, 0, -1]);
+    assert.deepEqual(['latest', ' 0.3.352 ', 'vscode', '', '1.2', 'v1.2.3', 5].map(normalizeSdkSpec), ['latest', '0.3.352', '', '', '', '', '']);
+  });
+
+  it('when VS Code catches up with the chosen version, its own copy is used again', async () => {
+    await npm.publish('1.2.0');
+    const m = manager();
+    await m.enable(undefined, undefined, { sdkVersion: 'latest' });
+    f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot;
+    await writeProduct(f.appRoot, '1.2.0', SHA_B);
+    await writeVsCodeCache(f.userData, '1.2.0', SHA_B);
+    assert.deepEqual((await m.status()).problems, [], 'the same version from npm is not a problem meanwhile');
+    const s = await m.ensureUpToDate(undefined, undefined, { sdkVersion: 'latest' });
+    assert.deepEqual([s.shimSdkVersion, s.expectedSdkVersion, s.sdkChosen, s.problems], ['1.2.0', '1.2.0', undefined, []]);
+    const r = await record(m);
+    assert.deepEqual([r.sdkPath, r.marker, r.wanted], [storeDirFor(f.home, '1.2.0', TARGET), undefined, 'latest']);
+  });
+
+  it('a damaged chosen copy is reported and fetched again by repair', async () => {
+    await npm.publish('1.2.0');
+    const m = manager();
+    await m.enable(undefined, undefined, { sdkVersion: '1.2.0' });
+    const dir = npmStoreDirFor(f.home, '1.2.0', TARGET);
+    await fsp.rm(sdkBinaryFor(dir, TARGET));
+    assert.match((await m.status()).problems.join('\n'), /failed verification/);
+    const s = await m.repair(undefined, undefined, { sdkVersion: '1.2.0' });
+    assert.deepEqual([s.shimSdkVersion, s.lastSdkSource, s.problems], ['1.2.0', 'npm', []]);
+    assert.equal(await isHealthySdkDir(dir, (await record(m)).marker as string, TARGET), true);
+    assert.deepEqual(await fsp.readdir(path.dirname(dir)), [`${TARGET}.npm`], 'no temp or aside dirs left');
   });
 });
 
