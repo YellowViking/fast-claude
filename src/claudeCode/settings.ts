@@ -5,6 +5,7 @@
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { errorCode, readFileIfExists, removePath, samePath, writeFileAtomic } from '../shim/fsUtil';
+import { withDirLock } from '../shim/lock';
 import { FAST_ROWS } from './rows';
 
 export const BASE_URL_ENV = 'ANTHROPIC_BASE_URL';
@@ -97,6 +98,8 @@ export interface ClaudeCodeSettingsOptions {
 export class ClaudeCodeSettings {
   readonly file: string;
   private readonly markerPath: string;
+  /** Every VS Code window has its own instance of this class; the file and the marker are changed by one at a time. */
+  private readonly lockDir: string;
   private readonly supported: boolean;
   private readonly processEnv: NodeJS.ProcessEnv;
 
@@ -104,6 +107,7 @@ export class ClaudeCodeSettings {
     this.file = o.file ?? defaultClaudeSettingsFile();
     this.processEnv = o.processEnv ?? process.env;
     this.markerPath = path.join(o.home, MARKER_FILE);
+    this.lockDir = path.join(o.home, 'claude-code.lock');
     // The apiKeyHelper is a cmd.exe command line.
     this.supported = (o.platform ?? process.platform) === 'win32';
   }
@@ -149,10 +153,14 @@ export class ClaudeCodeSettings {
    */
   async apply(o: ApplyOptions): Promise<ClaudeCodeSettingsStatus> {
     if (!this.supported) throw new ClaudeCodeSettingsError('unsupported', UNSUPPORTED);
+    return withDirLock(this.lockDir, () => this.applyLocked(o));
+  }
+
+  private async applyLocked(o: ApplyOptions): Promise<ClaudeCodeSettingsStatus> {
     let marker = await this.readMarker();
     if (marker && !samePath(marker.file, this.file)) {
       // CLAUDE_CONFIG_DIR changed: take the entries out of the old file first.
-      await this.remove();
+      await this.removeLocked();
       marker = undefined;
     }
     const { settings, exists } = await this.read(this.file);
@@ -228,6 +236,11 @@ export class ClaudeCodeSettings {
    * to remove. Throws, and keeps the marker for a later attempt, when the file cannot be read.
    */
   async remove(): Promise<boolean> {
+    if (!(await this.readMarker())) return false;
+    return withDirLock(this.lockDir, () => this.removeLocked());
+  }
+
+  private async removeLocked(): Promise<boolean> {
     const marker = await this.readMarker();
     if (!marker) return false;
     const { settings, exists } = await this.read(marker.file);

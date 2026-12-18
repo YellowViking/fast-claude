@@ -196,6 +196,25 @@ describe("Claude Code's settings file", () => {
     assert.equal(defaultClaudeSettingsFile({ CLAUDE_CONFIG_DIR: path.join(tmp, 'cfg') }, 'unused'), path.join(tmp, 'cfg', 'settings.json'));
   });
 
+  it('several VS Code windows changing the file at once leave whole JSON and a marker that matches it', async () => {
+    await write({ effortLevel: 'high', env: { KEEP: '1' } });
+    const windows = [manager(), manager(), manager(), manager()];
+    await Promise.all(windows.map((w, i) => w.apply({ proxyUrl: PROXY, signIn: i % 2 === 0 })));
+    const status = await windows[0].status();
+    assert.deepEqual([status.state, status.rows, status.proxyUrl], ['on', 4, PROXY]);
+    const settings = await read();
+    assert.deepEqual([settings.effortLevel, settings.env], ['high', { KEEP: '1', ANTHROPIC_BASE_URL: PROXY }]);
+    assert.equal(settings.modelPicker.options.length, 4, 'no row twice');
+
+    // One window removes while others apply again: whichever comes last, the file and the marker agree.
+    await Promise.all([windows[0].remove(), windows[1].apply({ proxyUrl: PROXY, signIn: true }), windows[2].remove(), windows[3].apply({ proxyUrl: PROXY, signIn: true })]);
+    const after = await windows[0].status();
+    assert.equal(after.state === 'on' ? (await read()).modelPicker.options.length : after.rows, after.state === 'on' ? 4 : 0);
+    assert.equal(await windows[0].remove(), after.state === 'on');
+    assert.deepEqual(await read(), { effortLevel: 'high', env: { KEEP: '1' } }, 'exactly what the user had');
+    assert.deepEqual(await fsp.readdir(home), [], 'no marker and no lock left');
+  });
+
   it('the uninstall hook takes the entries out', async () => {
     const env = { get: async () => undefined, set: async () => undefined, unset: async () => undefined };
     const quiet = await runUninstall({ home, envVar: env, print: () => undefined });

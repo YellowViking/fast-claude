@@ -26,6 +26,8 @@ export interface DirLockOptions {
   pollMs?: number;
   staleMs?: number;
   heartbeatMs?: number;
+  /** Called once when the lock is held by another live process and this call starts waiting. */
+  onWait?: () => void;
   /** Injected by tests. */
   isAlive?: (pid: number) => boolean;
   now?: () => number;
@@ -111,6 +113,11 @@ export async function withDirLock<T>(lockDir: string, fn: () => Promise<T>, o: D
     if (!waitedLogged) {
       waitedLogged = true;
       o.log?.info(`[shim] waiting for another VS Code window to finish updating the Claude Agent SDK store...`);
+      try {
+        o.onWait?.();
+      } catch {
+        // a progress reporter must not break the lock
+      }
     }
     await abortableDelay(o.pollMs ?? 250, o.signal);
   }

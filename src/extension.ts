@@ -1,6 +1,7 @@
 // Fast Claude entry point: wires the Copilot provider, the Claude agent shim manager, the status bar
 // and commands, and returns the public API.
 import * as path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import * as vscode from 'vscode';
 import { createFastOpusApi, type FastOpusApi } from './api';
 import { ClaudeCodeFastModels } from './claudeCode/fastModels';
@@ -24,7 +25,16 @@ import { createOutputLogger } from './outputLog';
 import { hasOnboardingWork, planOnboarding } from './onboarding';
 import { registerFastOpusProvider, type ProviderHandle } from './provider';
 import { DEFAULT_BASE_URL } from './provider/types';
-import { ApiKeyEnv, ClaudeAgentShimManager, createDefaultUserEnvVar, defaultFastOpusHome, type ShimStatus, type UserEnvVar } from './shim';
+import {
+  ApiKeyEnv,
+  ClaudeAgentShimManager,
+  claimOnce,
+  createDefaultUserEnvVar,
+  defaultFastOpusHome,
+  releaseClaim,
+  type ShimStatus,
+  type UserEnvVar,
+} from './shim';
 import { FastOpusStatusBar } from './statusBar';
 import { describeClaudeCodeFastModels } from './statusText';
 import { userDataPathFromGlobalStorage } from './hostPaths';
@@ -53,10 +63,24 @@ const BACKGROUND_UPKEEP_TIMEOUT_MS = 30 * 60_000;
 const FOCUS_REFRESH_MS = 30_000;
 /** A focused window looks for new usage in Claude Code's session logs this often. */
 const COST_SCAN_MS = 60_000;
-/** How often a window checks that the proxy Claude Code's settings file points at is being served. */
+/**
+ * How often a window checks that the proxy Claude Code's settings file points at is being served,
+ * and whether another window or VS Code instance changed the Claude agent shim.
+ */
 const PROXY_CHECK_MS = 10_000;
 /** globalState flag: the one-time offer to run Set Up was shown. */
 const SETUP_OFFERED_KEY = 'fastOpus.setupOffered';
+/**
+ * Every window gets the same events (a changed setting, a busy proxy port). The window the user is
+ * in acts and reports first; the others wait this long.
+ */
+const UNFOCUSED_HEAD_START_MS = 1_500;
+/** Windows that start together offer the setup once; a VS Code with other user data started later may offer it too. */
+const SETUP_OFFER_CLAIM_MS = 10 * 60_000;
+/** Long enough for every window to finish handling one setting change. */
+const SDK_CHANGE_CLAIM_MS = 30_000;
+/** A proxy problem that persists is reported again at most this often (by a window opened later). */
+const PROXY_PROBLEM_CLAIM_MS = 60 * 60_000;
 
 class FastOpusController implements CommandHost, vscode.Disposable {
   readonly provider: ProviderHandle;
@@ -66,7 +90,12 @@ class FastOpusController implements CommandHost, vscode.Disposable {
   readonly claudeCode: ClaudeCodeFastModels;
   private readonly proxy: FastProxy;
   private readonly proxyTimer: NodeJS.Timeout;
-  private proxyProblemShown = false;
+  /** The proxy problem this window has seen (and one window has reported). */
+  private proxyProblem: string | undefined;
+  /** Fast Claude's data directory, shared by every window and VS Code installation of this user. */
+  private readonly home: string;
+  /** shim.changeStamp() as of the last status read. */
+  private shimStamp: string | undefined;
   private readonly statusBar: FastOpusStatusBar;
   private readonly disposables: vscode.Disposable[] = [];
   /** Aborted on deactivate, so a background download does not outlive the extension host. */
@@ -88,6 +117,7 @@ class FastOpusController implements CommandHost, vscode.Disposable {
     // Extension tests keep all files under the extension's global storage and never read the real ~/.claude.
     const testMode = context.extensionMode === vscode.ExtensionMode.Test;
     const home = testMode ? path.join(context.globalStorageUri.fsPath, 'test-home') : defaultFastOpusHome();
+    this.home = home;
     this.claudeProjectsDir = testMode ? path.join(home, 'claude-projects') : defaultClaudeProjectsDir();
 
     this.cost = new CostTracker(
@@ -126,7 +156,10 @@ class FastOpusController implements CommandHost, vscode.Disposable {
       ...(testMode ? { ports: [0] } : {}),
     });
     // Also takes the port over when the VS Code window that served it has closed.
-    this.proxyTimer = setInterval(() => void this.checkClaudeCodeProxy(), PROXY_CHECK_MS);
+    this.proxyTimer = setInterval(() => {
+      void this.checkClaudeCodeProxy();
+      void this.followOtherWindows();
+    }, PROXY_CHECK_MS);
     this.proxyTimer.unref();
 
     this.statusBar = new FastOpusStatusBar(
@@ -153,6 +186,8 @@ class FastOpusController implements CommandHost, vscode.Disposable {
         // Agent sessions write shim.log in another process; re-read it so the tooltip is not stale.
         if (Date.now() - this.lastShimStatusAt > FOCUS_REFRESH_MS) {
           void this.refreshShimStatus().catch((err) => this.log.warn(`Shim status refresh failed: ${describeError(err)}`));
+        } else {
+          void this.followOtherWindows();
         }
       }),
       ...registerCommands(this),
@@ -204,11 +239,16 @@ class FastOpusController implements CommandHost, vscode.Disposable {
     try {
       const state = await this.claudeCode.reconcile();
       if (state?.kind !== 'port-busy' && state?.kind !== 'error') {
-        this.proxyProblemShown = false;
+        const solved = this.proxyProblem;
+        this.proxyProblem = undefined;
+        if (solved !== undefined) await releaseClaim(this.home, solved).catch(() => undefined);
         return;
       }
-      if (this.proxyProblemShown) return;
-      this.proxyProblemShown = true;
+      const problem = `proxy-${state.kind}-${state.url}`;
+      if (this.proxyProblem === problem) return;
+      this.proxyProblem = problem;
+      // Every window tries the same port and finds the same problem: one of them reports it.
+      if (!(await this.announceOnce(problem, PROXY_PROBLEM_CLAIM_MS))) return;
       const choice = await vscode.window.showWarningMessage(`Fast Claude, Claude Code: ${describeClaudeCodeFastModels(await this.claudeCode.status())}`, 'Repair');
       if (choice === 'Repair') await vscode.commands.executeCommand(COMMANDS.claudeCodeEnable);
     } catch (err) {
@@ -228,6 +268,8 @@ class FastOpusController implements CommandHost, vscode.Disposable {
       ]);
       if (!hasOnboardingWork(planOnboarding({ hasStoredKey: key !== undefined, keyEnv, shim, claudeCode: claudeCode.settings }))) return;
       await this.context.globalState.update(SETUP_OFFERED_KEY, true);
+      // Windows that start together (a restored session) all get here before that flag reaches them.
+      if (!(await this.announceOnce('setup-offered', SETUP_OFFER_CLAIM_MS))) return;
       const choice = await vscode.window.showInformationMessage(
         "Fast Claude: set up your API key, VS Code's Claude agent and Claude Code in one step?",
         'Set Up',
@@ -238,21 +280,53 @@ class FastOpusController implements CommandHost, vscode.Disposable {
     }
   }
 
+  /**
+   * True in one window only, and in the one the user is in when there is one. For what every window
+   * finds out at the same time but the user should be told once. `ttlMs`: after that long it may be
+   * told again.
+   */
+  private async announceOnce(name: string, ttlMs?: number): Promise<boolean> {
+    try {
+      if (!vscode.window.state.focused) await sleep(UNFOCUSED_HEAD_START_MS);
+      return await claimOnce(this.home, name, ttlMs === undefined ? {} : { ttlMs });
+    } catch (err) {
+      // Rather told in two windows than in none.
+      this.log.warn(`Could not coordinate with other VS Code windows: ${describeError(err)}`);
+      return true;
+    }
+  }
+
+  /**
+   * Shows what another window or VS Code instance did to the Claude agent shim (Enable, Disable, a
+   * toggle, an update) in this window's status bar too. Never throws.
+   */
+  private async followOtherWindows(): Promise<void> {
+    try {
+      if (this.shimStatusInFlight || (await this.shim.changeStamp()) === this.shimStamp) return;
+      await this.refreshShimStatus();
+    } catch (err) {
+      this.log.warn(`Shim status refresh failed: ${describeError(err)}`);
+    }
+  }
+
   refreshShimStatus(): Promise<ShimStatus> {
     // Coalesce: status() may spawn PowerShell to read the user environment.
-    this.shimStatusInFlight ??= this.shim
-      .status()
-      .then((status) => {
-        if (this.lastShimStatus?.state !== status.state) this.log.info(`Claude agent shim state: ${status.state}`);
-        this.lastShimStatus = status;
-        this.lastShimStatusAt = Date.now();
-        this.statusBar.setShimStatus(status);
-        return status;
-      })
-      .finally(() => {
-        this.shimStatusInFlight = undefined;
-      });
+    this.shimStatusInFlight ??= this.readShimStatus().finally(() => {
+      this.shimStatusInFlight = undefined;
+    });
     return this.shimStatusInFlight;
+  }
+
+  private async readShimStatus(): Promise<ShimStatus> {
+    // Taken first: a change during the read is then seen as one at the next look.
+    const stamp = await this.shim.changeStamp().catch(() => undefined);
+    const status = await this.shim.status();
+    if (this.lastShimStatus?.state !== status.state) this.log.info(`Claude agent shim state: ${status.state}`);
+    this.lastShimStatus = status;
+    this.lastShimStatusAt = Date.now();
+    this.shimStamp = stamp;
+    this.statusBar.setShimStatus(status);
+    return status;
   }
 
   /** Loads the shared totals and counts fast-mode usage Claude Code logged since the last look. Never rejects. */
@@ -279,7 +353,11 @@ class FastOpusController implements CommandHost, vscode.Disposable {
     if (affects(SETTINGS.claudeAgentSdkVersion)) void this.applyClaudeAgentSdkVersion();
   }
 
-  /** Fetches the SDK version the setting now asks for and regenerates the shim. Every window gets the event; the store lock lets one do the work. */
+  /**
+   * Fetches the SDK version the setting now asks for and regenerates the shim. Every window of this
+   * VS Code gets the event; the store lock lets one of them do the work, and the others then find it
+   * done. The window the user is in goes first and shows the progress and the result.
+   */
   private async applyClaudeAgentSdkVersion(): Promise<void> {
     try {
       const before = await this.refreshShimStatus();
@@ -291,19 +369,28 @@ class FastOpusController implements CommandHost, vscode.Disposable {
       const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(BACKGROUND_UPKEEP_TIMEOUT_MS)]);
       let result: ShimStatus;
       try {
-        result = await vscode.window.withProgress(
-          { location: vscode.ProgressLocation.Notification, title: 'Fast Claude: Claude Agent SDK' },
-          (progress) => this.shim.ensureUpToDate((message) => progress.report({ message }), signal, read()),
-        );
+        if (vscode.window.state.focused) {
+          result = await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Notification, title: 'Fast Claude: Claude Agent SDK' },
+            (progress) => this.shim.ensureUpToDate((message) => progress.report({ message }), signal, read()),
+          );
+        } else {
+          await sleep(UNFOCUSED_HEAD_START_MS, undefined, { signal });
+          result = await this.shim.ensureUpToDate((message) => this.log.info(`[shim] ${message}`), signal, read());
+        }
       } finally {
         await this.shim.setFastMode(read().fastMode);
       }
       const status = await this.refreshShimStatus();
-      // Only the window that regenerated the shim reports it.
-      if (result.lastSdkSource === undefined) return;
       const problem = status.problems.join('\n\n');
-      if (status.shimSdkVersion === before.shimSdkVersion) {
-        if (problem) void vscode.window.showWarningMessage(`Fast Claude: ${problem}`);
+      const changed = status.shimSdkVersion !== before.shimSdkVersion;
+      // Nothing to tell: the same version as before, and this window did not regenerate the shim or found no problem.
+      if (!changed && (result.lastSdkSource === undefined || !problem)) return;
+      // Told once, whichever window did the work. Other VS Code instances have their own setting.
+      const claim = `sdk-${this.shim.mainPid}-${before.shimSdkVersion ?? 'none'}-${status.shimSdkVersion ?? 'none'}`;
+      if (!(await this.announceOnce(claim, SDK_CHANGE_CLAIM_MS))) return;
+      if (!changed) {
+        void vscode.window.showWarningMessage(`Fast Claude: ${problem}`);
         return;
       }
       const choice = await vscode.window.showInformationMessage(
@@ -352,6 +439,8 @@ export function activate(context: vscode.ExtensionContext): FastOpusApi {
 
   const controller = new FastOpusController(context, channel, log);
   context.subscriptions.push(controller);
+  // All windows of one VS Code share this process, its agent host, and so the SDK copy that is loaded.
+  log.info(`VS Code main process ${controller.shim.mainPid}.`);
   void controller.startBackgroundTasks();
 
   return createFastOpusApi({

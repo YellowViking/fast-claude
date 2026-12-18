@@ -11,7 +11,22 @@ import { ClaudeAgentShimManager, SDK_ROOT_ENV_VAR, ManualEnvVarSetupError, type 
 import { createManualUserEnvVar } from '../../src/shim/envVar';
 import { compareVersions, normalizeSdkSpec, resolveNpmSdk } from '../../src/shim/npmRegistry';
 import { gcStore, isCompletedSdkDir, isHealthySdkDir, npmStoreDirFor, sdkBinaryFor, sdkEntryFor, storeDirFor, storeRootFor } from '../../src/shim/sdkStore';
-import { installKeyFor, readInstalls, readShimConfig, shimConfigPath, shimEntryFor, shimLogPath, writeShimConfig } from '../../src/shim/shimFiles';
+import {
+  SHIM_TEMPLATE,
+  installKeyFor,
+  instanceKeyFor,
+  isDisabled,
+  loadedDirFor,
+  readInstalls,
+  readInstanceFastMode,
+  readShimConfig,
+  readShimTemplate,
+  shimConfigPath,
+  shimEntryFor,
+  shimLogPath,
+  writeInstalls,
+  writeShimConfig,
+} from '../../src/shim/shimFiles';
 
 const TARGET = 'win32-x64';
 const FAKE_SDK = 'export function query(p){return p} export function startup(p){return p}';
@@ -184,6 +199,15 @@ async function makeFixture(): Promise<Fixture> {
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
+
+/** What a process that imported the shim leaves in <shimRoot>/loaded. */
+async function writeLoaded(shimRoot: string, record: { pid: number; sdkVersion: string; mainPid?: number; ppid?: number }): Promise<string> {
+  const dir = loadedDirFor(shimRoot);
+  await fsp.mkdir(dir, { recursive: true });
+  const file = path.join(dir, `${record.pid}.json`);
+  await fsp.writeFile(file, `${JSON.stringify({ host: os.hostname(), install: '', at: new Date().toISOString(), ...record })}\n`);
+  return file;
+}
 
 describe('ClaudeAgentShimManager state machine', () => {
   let f: Fixture;
@@ -461,7 +485,7 @@ describe('a newer SDK from npm (fastOpus.claudeAgent.sdkVersion)', () => {
   let npm: FakeNpm;
   let clock = 0;
   const manager = (): ClaudeAgentShimManager => f.manager({ fetchImpl: npm.fetchImpl, now: () => clock });
-  const record = async (m: ClaudeAgentShimManager) => (await readInstalls(m.shimRoot))[installKeyFor(process.execPath)];
+  const record = async (m: ClaudeAgentShimManager) => (await readInstalls(m.shimRoot))[instanceKeyFor(process.execPath, f.userData)];
   const storeVersions = async (): Promise<string[]> => (await fsp.readdir(storeRootFor(f.home))).sort();
 
   beforeEach(async () => {
@@ -524,6 +548,56 @@ describe('a newer SDK from npm (fastOpus.claudeAgent.sdkVersion)', () => {
     assert.deepEqual([s.shimSdkVersion, s.sdkChosen, s.wantedSdkVersion, s.problems], ['1.0.0', undefined, undefined, []]);
     const r = await record(m);
     assert.deepEqual([r.sdkPath, r.marker, r.wanted], [storeDirFor(f.home, '1.0.0', TARGET), undefined, undefined]);
+  });
+
+  it('two windows that get the same setting change download the chosen version once', async () => {
+    const a = manager();
+    const b = manager();
+    await a.enable();
+    f.processEnv[SDK_ROOT_ENV_VAR] = a.shimRoot;
+    await npm.publish('1.2.0');
+    const [sa, sb] = await Promise.all([
+      a.ensureUpToDate(undefined, undefined, { sdkVersion: 'latest' }),
+      b.ensureUpToDate(undefined, undefined, { sdkVersion: 'latest' }),
+    ]);
+    assert.deepEqual([sa.shimSdkVersion, sb.shimSdkVersion], ['1.2.0', '1.2.0']);
+    assert.equal(npm.calls.filter((url) => url.endsWith('.tgz')).length, 2, 'the SDK and its binary package, once each');
+    assert.deepEqual([sa.lastSdkSource, sb.lastSdkSource].filter(Boolean), ['npm'], 'the window that came second found the work done');
+    assert.deepEqual([...sa.problems, ...sb.problems], []);
+    assert.equal(await fsp.stat(path.join(f.home, 'store.lock')).catch(() => undefined), undefined, 'lock released');
+  });
+
+  it('two VS Code instances of one installation (separate user data dirs) keep their own SDK version and fast mode', async () => {
+    await npm.publish('1.1.0');
+    await npm.publish('1.2.0');
+    const userDataB = path.join(f.tmp, 'userdata-b');
+    const a = manager();
+    const b = f.manager({ fetchImpl: npm.fetchImpl, now: () => clock, userDataPath: userDataB });
+    await a.enable(undefined, undefined, { sdkVersion: 'latest', fastMode: true });
+    f.processEnv[SDK_ROOT_ENV_VAR] = a.shimRoot;
+    await b.ensureUpToDate(undefined, undefined, { sdkVersion: '1.1.0', fastMode: false });
+
+    const root = a.shimRoot;
+    const keyA = instanceKeyFor(process.execPath, f.userData);
+    const keyB = instanceKeyFor(process.execPath, userDataB);
+    let installs = await readInstalls(root);
+    assert.deepEqual(Object.keys(installs).sort(), [keyA, keyB].sort());
+    assert.deepEqual([installs[keyA].sdkVersion, installs[keyB].sdkVersion], ['1.2.0', '1.1.0']);
+    let [sa, sb] = [await a.status(), await b.status()];
+    assert.deepEqual([sa.shimSdkVersion, sa.fastMode, sb.shimSdkVersion, sb.fastMode], ['1.2.0', true, '1.1.0', false]);
+    assert.deepEqual([...sa.problems, ...sb.problems], []);
+
+    // A window of the first instance applies its setting again (a start, a changed setting).
+    await a.setFastMode(true);
+    [sa, sb] = [await a.status(), await b.status()];
+    assert.deepEqual([sa.fastMode, sb.fastMode], [true, false], 'the other instance keeps its own value');
+    assert.deepEqual([await readInstanceFastMode(root, keyA), await readInstanceFastMode(root, keyB)], [true, false]);
+
+    // Regenerating for one instance keeps the other one's record and SDK copy.
+    await a.repair();
+    installs = await readInstalls(root);
+    assert.deepEqual([installs[keyA].sdkVersion, installs[keyB].sdkVersion], ['1.2.0', '1.1.0']);
+    assert.deepEqual(await storeVersions(), ['1.0.0', '1.1.0', '1.2.0']);
   });
 
   it('when npm cannot be reached VS Code\'s version is used and the reason is reported, then retried', async () => {
@@ -744,8 +818,8 @@ describe('store races, install registry and fast mode during long operations', (
     f.processEnv[SDK_ROOT_ENV_VAR] = stable.shimRoot;
     await insiders.ensureUpToDate();
     let installs = await readInstalls(stable.shimRoot);
-    const keyA = installKeyFor('C:/Program Files/Microsoft VS Code/Code.exe');
-    const keyB = installKeyFor('C:/Program Files/Microsoft VS Code Insiders/Code - Insiders.exe');
+    const keyA = instanceKeyFor('C:/Program Files/Microsoft VS Code/Code.exe', f.userData);
+    const keyB = instanceKeyFor('C:/Program Files/Microsoft VS Code Insiders/Code - Insiders.exe', f.userData);
     assert.deepEqual(Object.keys(installs).sort(), [keyA, keyB].sort());
     assert.equal(installs[keyA].sdkVersion, '1.0.0');
     assert.equal(installs[keyB].sdkVersion, '2.0.0');
@@ -840,9 +914,153 @@ describe('store races, install registry and fast mode during long operations', (
     s = await f.manager().ensureUpToDate();
     assert.equal(s.state, 'active', 'startup upkeep heals the error state');
     assert.equal(s.fastMode, false, 'no setting passed and no readable config: off');
-    await writeShimConfig(root, { ...(await readShimConfig(root))!, fastMode: true });
+    await f.manager().setFastMode(true);
+    s = await f.manager().repair();
+    assert.equal(s.fastMode, true, 'what this VS Code instance asked for is kept');
+    assert.equal((await readShimConfig(root))?.fastMode, true);
+    // A shim from before fast mode was recorded per instance has only the shared value.
+    await fsp.rm(path.join(root, 'instances'), { recursive: true, force: true });
     s = await f.manager().repair();
     assert.equal(s.fastMode, true, 'a readable config keeps its value');
+    await writeShimConfig(root, { ...(await readShimConfig(root))!, fastMode: false });
+    s = await f.manager().repair();
+    assert.equal(s.fastMode, false);
+  });
+
+  it('Disable in one window stops another window that is in the middle of an update, until Enable', async () => {
+    const { bytes, sha } = await buildTgz(f.tmp, 'other-window');
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const a = f.manager();
+    await a.enable();
+    f.processEnv[SDK_ROOT_ENV_VAR] = a.shimRoot;
+    await writeProduct(f.appRoot, '2.0.0', sha);
+    let open!: () => void;
+    const net = slowFetch(bytes, new Promise<void>((r) => (open = r)));
+    const b = f.manager({ fetchImpl: net.fetchImpl });
+    const update = b.ensureUpToDate(undefined, undefined, { fastMode: true });
+    await new Promise((r) => setTimeout(r, 50));
+
+    const t0 = Date.now();
+    const off = await a.disable();
+    assert.ok(Date.now() - t0 < 2000, 'not queued behind the other window\'s download');
+    assert.equal(off.fastMode, false);
+    assert.equal(await isDisabled(f.home), true);
+    assert.equal((await readShimConfig(a.shimRoot))?.fastMode, false);
+
+    open();
+    const s = await update; // another window's manager: Disable cannot abort it
+    assert.equal(s.shimSdkVersion, '2.0.0');
+    assert.equal(s.fastMode, false);
+    assert.equal((await readShimConfig(a.shimRoot))?.fastMode, false, 'the regenerated config stays off');
+    // What the other window does after its update, and on every setting change.
+    await b.setFastMode(true);
+    assert.equal((await readShimConfig(a.shimRoot))?.fastMode, false);
+    assert.equal((await b.status()).fastMode, false);
+
+    await b.enable();
+    assert.equal(await isDisabled(f.home), false);
+    assert.equal((await readShimConfig(a.shimRoot))?.fastMode, true);
+    assert.equal((await a.status()).fastMode, true, 'every window sees it');
+  });
+
+  it('toggles from several windows at once leave a readable config and no lock behind', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const windows = [f.manager(), f.manager(), f.manager()];
+    await windows[0].enable();
+    f.processEnv[SDK_ROOT_ENV_VAR] = windows[0].shimRoot;
+    const before = await windows[0].changeStamp();
+    await Promise.all([
+      ...windows.flatMap((w, i) => [w.setFastMode(i % 2 === 0), w.setFastMode(i % 2 === 1)]),
+      windows[1].repair(),
+    ]);
+    await Promise.all(windows.map((w) => w.setFastMode(false)));
+    const config = await readShimConfig(windows[0].shimRoot);
+    assert.deepEqual([config?.fastMode, config?.sdkVersion], [false, '1.0.0']);
+    assert.deepEqual((await Promise.all(windows.map((w) => w.status()))).map((s) => [s.state, s.fastMode, s.problems.length]), [
+      ['active', false, 0],
+      ['active', false, 0],
+      ['active', false, 0],
+    ]);
+    assert.notEqual(await windows[2].changeStamp(), before, 'a window can tell that another one changed something');
+    assert.deepEqual((await fsp.readdir(f.home)).filter((n) => n.includes('.lock')), []);
+  });
+
+  it('keeps the SDK copy a running agent host has loaded, and forgets agent hosts that are gone', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const m = f.manager({ isAlive: (pid) => pid === 111 || pid === 333 });
+    await m.enable();
+    f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot;
+    for (const version of ['0.7.0', '0.8.0', '0.9.0']) await fsp.mkdir(storeDirFor(f.home, version, TARGET), { recursive: true });
+    const live = await writeLoaded(m.shimRoot, { pid: 111, sdkVersion: '0.8.0' });
+    const gone = await writeLoaded(m.shimRoot, { pid: 222, sdkVersion: '0.9.0' });
+    // Its pid names a process again, but the VS Code it belonged to is gone.
+    const reused = await writeLoaded(m.shimRoot, { pid: 333, mainPid: 444, sdkVersion: '0.7.0' });
+    await writeProduct(f.appRoot, '2.0.0', SHA_B);
+    await writeVsCodeCache(f.userData, '2.0.0', SHA_B);
+    await m.ensureUpToDate();
+    assert.deepEqual((await fsp.readdir(storeRootFor(f.home))).sort(), ['0.8.0', '1.0.0', '2.0.0']);
+    assert.ok(await fsp.stat(live));
+    assert.equal(await fsp.stat(gone).catch(() => undefined), undefined);
+    assert.equal(await fsp.stat(reused).catch(() => undefined), undefined);
+  });
+
+  it('reports what the agent host of this VS Code instance has loaded, not another instance\'s', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const here = f.manager({ mainPid: 5000, isAlive: () => true });
+    await here.enable();
+    f.processEnv[SDK_ROOT_ENV_VAR] = here.shimRoot;
+    assert.equal((await here.status()).loadedSdkVersion, undefined);
+    await writeLoaded(here.shimRoot, { pid: 10, mainPid: 5000, sdkVersion: '0.9.0' });
+    await writeLoaded(here.shimRoot, { pid: 11, ppid: 6000, sdkVersion: '0.7.0' });
+    const entry = (pid: number, model: string, at: number): string => `${JSON.stringify({ at: new Date(at).toISOString(), fn: 'query', fastMode: true, model, pid })}\n`;
+    await fsp.appendFile(shimLogPath(here.shimRoot), entry(10, 'mine', 1000) + entry(11, 'theirs', 2000));
+
+    let s = await here.status();
+    assert.deepEqual([s.shimSdkVersion, s.loadedSdkVersion, s.lastActivity?.model], ['1.0.0', '0.9.0', 'mine']);
+    s = await f.manager({ mainPid: 6000, isAlive: () => true }).status();
+    assert.deepEqual([s.loadedSdkVersion, s.lastActivity?.model], ['0.7.0', 'theirs']);
+    s = await f.manager({ mainPid: 7000, isAlive: () => true }).status();
+    assert.deepEqual([s.loadedSdkVersion, s.lastActivity], [undefined, undefined], 'a VS Code whose agent host has not started shows nobody else\'s activity');
+    s = await f.manager({ mainPid: 5000, isAlive: () => false }).status();
+    assert.equal(s.loadedSdkVersion, undefined, 'a record left behind by a process that is gone');
+  });
+
+  it('a shim written by an earlier build is regenerated, and its record moves to this instance', async () => {
+    await writeProduct(f.appRoot, '1.0.0', SHA_A);
+    await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
+    const m = f.manager();
+    await m.enable();
+    const root = m.shimRoot;
+    f.processEnv[SDK_ROOT_ENV_VAR] = root;
+    assert.equal(await readShimTemplate(root), SHIM_TEMPLATE);
+    const key = instanceKeyFor(process.execPath, f.userData);
+    const legacy = installKeyFor(process.execPath);
+    const record = (await readInstalls(root))[key];
+
+    // As the build before left it: no revision line, the record under the installation alone.
+    const entry = shimEntryFor(root);
+    await fsp.writeFile(entry, readFileSync(entry, 'utf8').replace(/^\/\/ fast-opus-shim-template: .*\r?\n/m, ''));
+    await writeInstalls(root, { [legacy]: record });
+    assert.equal(await readShimTemplate(root), 1);
+    let s = await m.status();
+    assert.deepEqual([s.state, s.shimSdkVersion, s.problems], ['active', '1.0.0', []], 'the old record still counts');
+    s = await m.ensureUpToDate();
+    assert.deepEqual([s.state, s.shimSdkVersion, s.problems], ['active', '1.0.0', []]);
+    assert.equal(await readShimTemplate(root), SHIM_TEMPLATE);
+    assert.deepEqual(Object.keys(await readInstalls(root)), [key]);
+
+    // A record another user data dir left under that key is not ours to remove, and what a newer
+    // Fast Claude recorded in it survives a rewrite by this one.
+    const theirs = { ...record, vscodeCacheRoot: path.join(f.tmp, 'other', 'agent-host', 'sdk-cache', 'claude'), future: 'kept' };
+    await writeInstalls(root, { [legacy]: theirs, [key]: record });
+    await m.repair();
+    const installs = await readInstalls(root);
+    assert.deepEqual(Object.keys(installs).sort(), [legacy, key].sort());
+    assert.equal((installs[legacy] as unknown as Record<string, unknown>).future, 'kept');
   });
 
   it('macOS/Linux: a process that has the variable is active even when the persistent value is invisible', async () => {

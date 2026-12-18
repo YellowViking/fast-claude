@@ -8,13 +8,20 @@ import { after, before, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import {
   REQUIRED_SDK_EXPORTS,
+  clearDisabled,
   generateShim,
   installKeyFor,
+  instanceKeyFor,
+  markDisabled,
   parseActivityLine,
   parseExportNames,
   readInstalls,
+  readLoaded,
+  readShimConfig,
   shimEntryFor,
   shimLogPath,
+  writeInstanceFastMode,
+  writeShimConfig,
   type InstallRecord,
 } from '../../src/shim/shimFiles';
 
@@ -46,12 +53,28 @@ interface DynamicShim {
   query(p: unknown): { fn: string; version: string; p: { options?: { settings?: unknown } } };
   tool(p: unknown): { version: string };
   SDK_VERSION: string;
-  __fastOpus: { selected: { sdkVersion: string; source: string; expectedSdkVersion?: string }; installKey(p: string): string };
+  __fastOpus: { selected: { sdkVersion: string; source: string; expectedSdkVersion?: string }; installKey(p: string): string; instance?: string };
 }
 
 let counter = 0;
 async function load(shimRoot: string): Promise<DynamicShim> {
   return (await import(`${pathToFileURL(shimEntryFor(shimRoot)).href}?case=${++counter}`)) as DynamicShim;
+}
+
+/** Loads the shim as the agent host of a VS Code instance does: VS Code passes it the user data dir and its main pid. */
+async function loadAs(shimRoot: string, userData: string | undefined, mainPid?: number): Promise<DynamicShim> {
+  const argv = process.argv;
+  const pid = process.env.VSCODE_PID;
+  process.argv = userData === undefined ? argv : [...argv, '--logsPath', 'x', '--user-data-dir', userData, '--telemetry-level', 'off'];
+  if (mainPid === undefined) delete process.env.VSCODE_PID;
+  else process.env.VSCODE_PID = String(mainPid);
+  try {
+    return await load(shimRoot);
+  } finally {
+    process.argv = argv;
+    if (pid === undefined) delete process.env.VSCODE_PID;
+    else process.env.VSCODE_PID = pid;
+  }
 }
 
 describe('dynamic shim (per-installation SDK selection)', () => {
@@ -190,6 +213,80 @@ describe('dynamic shim (per-installation SDK selection)', () => {
     await fsp.rm(path.join(storeRoot, '2.0.0'), { recursive: true, force: true });
     shim = await load(shimRoot);
     assert.deepEqual([shim.__fastOpus.selected.source, shim.SDK_VERSION, shim.__fastOpus.selected.expectedSdkVersion], ['install', '1.5.0', '2.0.0']);
+  });
+
+  it('tells Fast Claude what it loaded, and applies Disable and the fast mode of its own VS Code instance at once', async () => {
+    const base = path.join(tmp, 'case7');
+    const v1 = await writeSdk(path.join(base, 'store', '1.0.0', TARGET), '1.0.0');
+    const shimRoot = path.join(base, 'shim');
+    const userData = path.join(base, 'User Data') + path.sep;
+    const key = instanceKeyFor(process.execPath, userData);
+    await generateShim({ shimRoot, home: base, sdkRoot: v1, sdkVersion: '1.0.0', extensionVersion: '9', fastMode: true, target: TARGET, installKey: key });
+    const shim = await loadAs(shimRoot, userData, 4242);
+    assert.equal(shim.__fastOpus.instance, key, 'the shim and the extension derive the same key');
+
+    const loaded = (await readLoaded(shimRoot)).find((r) => r.pid === process.pid);
+    assert.deepEqual(
+      [loaded?.mainPid, loaded?.ppid, loaded?.host, loaded?.install, loaded?.instance, loaded?.sdkVersion, loaded?.root],
+      [4242, process.ppid, os.hostname(), me, key, '1.0.0', v1],
+    );
+
+    const fast = (s: DynamicShim): unknown => s.query({ options: { settings: {} } }).p.options?.settings;
+    assert.deepEqual(fast(shim), { fastMode: true });
+    const entry = parseActivityLine((await fsp.readFile(shimLogPath(shimRoot), 'utf8')).trim().split('\n').pop() ?? '');
+    assert.deepEqual([entry?.pid, entry?.fastMode], [process.pid, true], 'the shared log says which agent host it was');
+
+    // This instance's own value wins over the shared one, in both directions, without a reload.
+    await writeInstanceFastMode(shimRoot, key, false);
+    assert.deepEqual(fast(shim), {});
+    await writeShimConfig(shimRoot, { ...(await readShimConfig(shimRoot))!, fastMode: false });
+    await writeInstanceFastMode(shimRoot, key, true);
+    assert.deepEqual(fast(shim), { fastMode: true });
+    // Another instance without a value of its own follows the shared one.
+    const other = await loadAs(shimRoot, path.join(base, 'other'));
+    assert.deepEqual(fast(other), {});
+    // Disable, in whichever window of whichever instance, wins over both.
+    await markDisabled(base);
+    assert.deepEqual(fast(shim), {});
+    await clearDisabled(base);
+    assert.deepEqual(fast(shim), { fastMode: true });
+  });
+
+  it('a VS Code instance without a record gets VS Code\'s version, not the one another instance chose', async () => {
+    const base = path.join(tmp, 'case8');
+    const storeRoot = path.join(base, 'store');
+    const shipped = await writeSdk(path.join(storeRoot, '1.0.0', TARGET), '1.0.0', { sha: SHA_A });
+    const chosen = await writeSdk(path.join(storeRoot, '1.5.0', `${TARGET}.npm`), '1.5.0', { sha: SHA_B });
+    const shimRoot = path.join(base, 'shim');
+    const mine = path.join(base, 'ud-a');
+    await generateShim({
+      shimRoot, home: base, sdkRoot: chosen, sdkVersion: '1.5.0', extensionVersion: '9', fastMode: true, target: TARGET, storeRoot,
+      installKey: instanceKeyFor(process.execPath, mine), fallbackSdkRoot: shipped,
+      install: { marker: SHA_B, wanted: 'latest', sha256: SHA_A, shippedVersion: '1.0.0' },
+    });
+    let shim = await loadAs(shimRoot, mine);
+    assert.deepEqual([shim.__fastOpus.selected.source, shim.SDK_VERSION], ['chosen', '1.5.0']);
+    // The same installation started with another user data dir: its own settings did not ask for 1.5.0.
+    shim = await loadAs(shimRoot, path.join(base, 'ud-b'));
+    assert.deepEqual([shim.__fastOpus.selected.source, shim.SDK_VERSION], ['default', '1.0.0']);
+    // A process that was not told its user data dir: the one record of this installation is its own.
+    shim = await loadAs(shimRoot, undefined);
+    assert.deepEqual([shim.__fastOpus.selected.source, shim.SDK_VERSION], ['chosen', '1.5.0']);
+
+    // A record an older Fast Claude wrote under the installation alone still counts for all its instances.
+    const legacy: Record<string, InstallRecord> = { [me]: { sdkVersion: '1.0.0', sdkPath: shipped, sha256: SHA_A, seenAt: new Date().toISOString() } };
+    await generateShim({
+      shimRoot, home: base, sdkRoot: chosen, sdkVersion: '1.5.0', extensionVersion: '9', fastMode: true, target: TARGET, storeRoot,
+      installKey: 'c:/other|c:/data', fallbackSdkRoot: shipped, install: { marker: SHA_B, sha256: SHA_A, shippedVersion: '1.0.0' }, installs: legacy,
+    });
+    shim = await loadAs(shimRoot, mine);
+    assert.deepEqual([shim.__fastOpus.selected.source, shim.SDK_VERSION], ['install', '1.0.0']);
+    // dropKeys: this instance's record moves from the old key to the new one.
+    const moved = await generateShim({
+      shimRoot, home: base, sdkRoot: shipped, sdkVersion: '1.0.0', extensionVersion: '9', fastMode: true, target: TARGET, storeRoot,
+      installKey: instanceKeyFor(process.execPath, mine), dropKeys: [me], install: { sha256: SHA_A }, installs: legacy,
+    });
+    assert.deepEqual(Object.keys(moved.installs), [instanceKeyFor(process.execPath, mine)]);
   });
 
   it('drops install records not seen for 60 days', async () => {

@@ -95,8 +95,13 @@ export function describeShimState(status: ShimStatus): string {
 export function describeSdkVersions(status: ShimStatus): string | undefined {
   if (!status.shimSdkVersion && !status.expectedSdkVersion) return undefined;
   const asked = status.wantedSdkVersion ? `setting fastOpus.claudeAgent.sdkVersion = ${status.wantedSdkVersion}` : undefined;
-  if (status.sdkChosen) return `shim ${status.shimSdkVersion ?? '-'} (${asked ?? 'chosen'}), VS Code ships ${status.expectedSdkVersion ?? '-'}`;
-  return `shim ${status.shimSdkVersion ?? '-'}, VS Code expects ${status.expectedSdkVersion ?? '-'}${asked ? ` (${asked}: nothing newer in use)` : ''}`;
+  // One agent host serves every window of this VS Code and keeps the copy it started with.
+  const loaded =
+    status.loadedSdkVersion && status.shimSdkVersion && status.loadedSdkVersion !== status.shimSdkVersion
+      ? `; this VS Code has ${status.loadedSdkVersion} loaded until you quit it completely and start it again`
+      : '';
+  if (status.sdkChosen) return `shim ${status.shimSdkVersion ?? '-'} (${asked ?? 'chosen'}), VS Code ships ${status.expectedSdkVersion ?? '-'}${loaded}`;
+  return `shim ${status.shimSdkVersion ?? '-'}, VS Code expects ${status.expectedSdkVersion ?? '-'}${asked ? ` (${asked}: nothing newer in use)` : ''}${loaded}`;
 }
 
 /** Whether VS Code's Claude agent and Claude Code's sign-in entry have a key in their environment. */

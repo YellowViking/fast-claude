@@ -5,6 +5,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import * as path from 'node:path';
 import type { UserEnvVar } from './envVar';
 import { readFileIfExists, removePath, writeFileAtomic } from './fsUtil';
+import { withDirLock } from './lock';
 
 export const API_KEY_ENV_VAR = 'ANTHROPIC_API_KEY';
 /** Variables that give a native Claude Code session a credential. */
@@ -38,6 +39,8 @@ function fingerprint(salt: string, key: string): Buffer {
 
 export class ApiKeyEnv {
   private readonly markerPath: string;
+  /** The variable and its marker are changed together, by one VS Code window at a time. */
+  private readonly lockDir: string;
 
   constructor(
     home: string,
@@ -45,6 +48,7 @@ export class ApiKeyEnv {
     private readonly processEnv: NodeJS.ProcessEnv = process.env,
   ) {
     this.markerPath = path.join(home, MARKER_FILE);
+    this.lockDir = path.join(home, 'api-key-env.lock');
   }
 
   async status(): Promise<ApiKeyEnvStatus> {
@@ -59,6 +63,10 @@ export class ApiKeyEnv {
   /** Sets the variable to `key`. Never replaces a value Fast Claude did not set. */
   async share(key: string): Promise<ShareResult> {
     if (this.envVar.automatic === false) return 'manual';
+    return withDirLock(this.lockDir, () => this.shareLocked(key));
+  }
+
+  private async shareLocked(key: string): Promise<ShareResult> {
     const current = await this.envVar.get(API_KEY_ENV_VAR);
     // Also when the user put the same key there: it stays theirs, so no marker is written.
     if (current === key) return 'unchanged';
@@ -78,18 +86,23 @@ export class ApiKeyEnv {
 
   /** Follows a changed stored key, but only when Fast Claude set the variable. Returns whether it did. */
   async updateIfOwned(key: string): Promise<boolean> {
-    const current = await this.envVar.get(API_KEY_ENV_VAR);
-    if (current === undefined || current === key || !(await this.owns(current))) return false;
-    return (await this.share(key)) === 'set';
+    if (this.envVar.automatic === false) return false;
+    return withDirLock(this.lockDir, async () => {
+      const current = await this.envVar.get(API_KEY_ENV_VAR);
+      if (current === undefined || current === key || !(await this.owns(current))) return false;
+      return (await this.shareLocked(key)) === 'set';
+    });
   }
 
   /** Removes the variable only when it still holds the key Fast Claude set. */
-  async unshare(): Promise<UnshareResult> {
-    const current = await this.envVar.get(API_KEY_ENV_VAR);
-    const owned = current !== undefined && (await this.owns(current));
-    if (owned) await this.envVar.unset(API_KEY_ENV_VAR);
-    await removePath(this.markerPath);
-    return owned ? 'removed' : current === undefined ? 'absent' : 'kept';
+  unshare(): Promise<UnshareResult> {
+    return withDirLock(this.lockDir, async () => {
+      const current = await this.envVar.get(API_KEY_ENV_VAR);
+      const owned = current !== undefined && (await this.owns(current));
+      if (owned) await this.envVar.unset(API_KEY_ENV_VAR);
+      await removePath(this.markerPath);
+      return owned ? 'removed' : current === undefined ? 'absent' : 'kept';
+    });
   }
 
   private async owns(value: string): Promise<boolean> {

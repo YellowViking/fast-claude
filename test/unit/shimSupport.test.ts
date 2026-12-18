@@ -10,7 +10,8 @@ import { samePath } from '../../src/shim/fsUtil';
 import { defaultFastOpusHome } from '../../src/shim/paths';
 import { archiveSha256ForTarget, completeMarkerContent, expandSdkUrl, readClaudeSdkProductInfo } from '../../src/shim/product';
 import { computeSdkTarget } from '../../src/shim/sdkTarget';
-import { readShimConfig, shimRootFor, writeShimConfig } from '../../src/shim/shimFiles';
+import { claimOnce, releaseClaim } from '../../src/shim/claim';
+import { instanceFilePath, isDisabled, readInstanceFastMode, readShimConfig, shimRootFor, writeInstanceFastMode, writeShimConfig } from '../../src/shim/shimFiles';
 import { runUninstall } from '../../src/shim/uninstallCore';
 
 describe('Windows user env var (injected execFile)', () => {
@@ -101,11 +102,17 @@ describe('uninstall hook logic', () => {
     try {
       const root = shimRootFor(home);
       await writeShimConfig(root, { schema: 1, fastMode: true, sdkVersion: '1', sdkPath: 'x', generatedBy: 'y' });
+      await writeInstanceFastMode(root, 'c:/code|c:/data', true);
       const env = memEnv(root);
       const lines = await runUninstall({ home, envVar: env, print: () => undefined });
       assert.equal(env.values.has(SDK_ROOT_ENV_VAR), false);
       assert.equal((await readShimConfig(root))?.fastMode, false);
       assert.ok(lines.some((l) => l.includes('removed')));
+      // Another VS Code installation that still has Fast Claude shares these files: it must not turn
+      // fast mode back on by itself, and a running agent host must not keep its own "on".
+      assert.equal(await isDisabled(home), true);
+      assert.equal(await readInstanceFastMode(root, 'c:/code|c:/data'), undefined);
+      assert.equal(await fsp.stat(instanceFilePath(root, 'c:/code|c:/data')).catch(() => undefined), undefined);
     } finally {
       await fsp.rm(home, { recursive: true, force: true });
     }
@@ -121,6 +128,31 @@ describe('uninstall hook logic', () => {
       const broken: UserEnvVar = { get: async () => { throw new Error('denied'); }, set: async () => undefined, unset: async () => undefined };
       const lines2 = await runUninstall({ home, envVar: broken, print: () => { throw new Error('stdout closed'); } });
       assert.ok(lines2.some((l) => l.includes('denied')));
+    } finally {
+      await fsp.rm(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('claims shared by all VS Code windows', () => {
+  it('one of many windows gets a claim; it can be released, and taken again after its time', async () => {
+    const home = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-claim-'));
+    try {
+      const name = 'proxy-port-busy-http://127.0.0.1:8788';
+      const first = await Promise.all(Array.from({ length: 8 }, () => claimOnce(home, name, { ttlMs: 60_000 })));
+      assert.equal(first.filter(Boolean).length, 1);
+      assert.equal(await claimOnce(home, 'another'), true, 'claims are per name');
+      assert.equal(await claimOnce(home, 'another'), false, 'without a time it is for good');
+
+      await releaseClaim(home, name);
+      assert.equal(await claimOnce(home, name, { ttlMs: 60_000 }), true);
+      assert.equal(await claimOnce(home, name, { ttlMs: 60_000 }), false);
+      const [file] = (await fsp.readdir(path.join(home, 'claims'))).filter((n) => n.startsWith('proxy-'));
+      const old = new Date(Date.now() - 120_000);
+      await fsp.utimes(path.join(home, 'claims', file), old, old);
+      const again = await Promise.all(Array.from({ length: 8 }, () => claimOnce(home, name, { ttlMs: 60_000 })));
+      assert.equal(again.filter(Boolean).length, 1, 'an expired claim goes to one window again');
+      assert.deepEqual((await fsp.readdir(path.join(home, 'claims'))).sort(), ['another.json', file].sort(), 'nothing left over');
     } finally {
       await fsp.rm(home, { recursive: true, force: true });
     }
@@ -155,6 +187,18 @@ describe('API key in the user environment', () => {
       assert.equal(await keyEnv.unshare(), 'removed');
       assert.equal(env.values.has(API_KEY_ENV_VAR), false);
       assert.equal(await keyEnv.unshare(), 'absent');
+    }));
+
+  it('two windows running Set Up at once share the key once and leave a marker that matches it', () =>
+    withHome(async (home) => {
+      const env = memEnv();
+      // Like the real setter (a PowerShell process), slow enough for two windows to overlap.
+      const slow: UserEnvVar = { ...env, get: env.get, unset: env.unset, set: async (n, v) => { await new Promise((r) => setTimeout(r, 30)); await env.set(n, v); } };
+      const [a, b] = [new ApiKeyEnv(home, slow, {}), new ApiKeyEnv(home, slow, {})];
+      assert.deepEqual((await Promise.all([a.share(KEY), b.share(KEY)])).sort(), ['set', 'unchanged']);
+      assert.equal((await a.status()).user, 'owned');
+      assert.deepEqual((await Promise.all([a.unshare(), b.unshare()])).sort(), ['absent', 'removed']);
+      assert.deepEqual(await fsp.readdir(home), [], 'no marker and no lock left');
     }));
 
   it("never replaces or removes a value it did not set, including one changed after sharing", () =>

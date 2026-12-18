@@ -1,11 +1,12 @@
 // Installs, toggles and reports the Claude Agent SDK shim for VS Code's built-in Claude agent.
 // VS Code-free: the extension passes appRoot/userDataPath/logsDir in.
 import { promises as fsp } from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import type { Logger } from '../log';
 import { SDK_ROOT_ENV_VAR, ManualEnvVarSetupError, createDefaultUserEnvVar, type UserEnvVar } from './envVar';
 import { pathExists, samePath } from './fsUtil';
-import { withDirLock } from './lock';
+import { pidAlive, withDirLock } from './lock';
 import { defaultFastOpusHome } from './paths';
 import { archiveSha256ForTarget, expandSdkUrl, readClaudeSdkProductInfo, type AgentSdkProductInfo } from './product';
 import { computeSdkTarget } from './sdkTarget';
@@ -23,16 +24,33 @@ import {
 } from './sdkStore';
 import {
   INSTALL_RECORD_TTL_MS,
+  SHIM_TEMPLATE,
+  clearDisabled,
+  disabledMarkerPath,
   generateShim,
   installKeyFor,
+  installsPath,
+  instanceFilePath,
+  instanceKeyFor,
+  isDisabled,
+  loadedDirFor,
+  mainPidFromEnv,
+  markDisabled,
+  pruneInstanceFastModes,
   readInstalls,
+  readInstanceFastMode,
   readLastShimActivity,
+  readLoaded,
   readShimConfig,
+  readShimTemplate,
+  shimConfigPath,
   shimEntryFor,
   shimRootFor,
   writeInstalls,
+  writeInstanceFastMode,
   writeShimConfig,
   type InstallRecord,
+  type LoadedRecord,
   type ShimActivity,
   type ShimConfig,
 } from './shimFiles';
@@ -48,11 +66,18 @@ export type ShimState =
 export interface ShimStatus {
   state: ShimState;
   platformSupported: boolean;
+  /** Fast mode as the agent host of this VS Code instance applies it to new sessions. */
   fastMode: boolean;
   /** The SDK version VS Code ships (product.json). */
   expectedSdkVersion?: string;
-  /** SDK version registered for this VS Code installation. */
+  /** SDK version registered for this VS Code instance (installation and user data dir): what its agent host loads at its next start. */
   shimSdkVersion?: string;
+  /**
+   * SDK version the running agent host of this VS Code instance has loaded through the shim. It keeps
+   * that copy until VS Code quits, whatever any window registers meanwhile. Absent while the agent
+   * host has not loaded the shim (or loaded one from before Fast Claude recorded this).
+   */
+  loadedSdkVersion?: string;
   /** fastOpus.claudeAgent.sdkVersion as the shim was generated for ("latest" or a version). Absent: the version VS Code ships. */
   wantedSdkVersion?: string;
   /** shimSdkVersion is newer than the one VS Code ships, on purpose (it came from npm). */
@@ -88,9 +113,15 @@ export interface ClaudeAgentShimManagerOptions {
   extensionVersion: string;
   /** For tests; defaults to the current host (mirrors VS Code's target computation). */
   sdkTarget?: string | null;
-  /** Executable of this VS Code installation (default process.execPath); keys the install registry. */
+  /** Executable of this VS Code installation (default process.execPath); with userDataPath it keys the install registry. */
   execPath?: string;
+  /**
+   * Main process of this VS Code instance, which is also the parent of its agent host. Default:
+   * VSCODE_PID of processEnv, else the parent of this process (an extension host is its child).
+   */
+  mainPid?: number;
   /** For tests. */
+  isAlive?: (pid: number) => boolean;
   lockStaleMs?: number;
   now?: () => number;
 }
@@ -132,6 +163,10 @@ const SEEN_REFRESH_MS = 7 * 24 * 60 * 60_000;
 export const LATEST_CHECK_MS = 24 * 60 * 60_000;
 /** After a failed lookup or download, the next try. */
 export const LOOKUP_RETRY_MS = 60 * 60_000;
+/** The config lock is held for a few file writes; a holder that is silent this long is stuck or gone. */
+const CONFIG_LOCK_STALE_MS = 10_000;
+/** A loaded record from another machine (a shared home directory) counts as in use for this long: its process cannot be checked. */
+const REMOTE_LOADED_TTL_MS = 30 * 24 * 60 * 60_000;
 
 export class ClaudeAgentShimManager {
   readonly shimRoot: string;
@@ -141,7 +176,13 @@ export class ClaudeAgentShimManager {
   private readonly processEnv: NodeJS.ProcessEnv;
   private readonly fetchImpl: typeof fetch;
   private readonly target: string | undefined;
-  private readonly installKey: string;
+  /** Key of this VS Code instance's record in installs.json: installation and user data dir. */
+  private readonly recordKey: string;
+  /** The key Fast Claude used before records were kept per user data dir. */
+  private readonly legacyKey: string;
+  /** Main process of this VS Code instance: the same for all its windows, another one after a restart. */
+  readonly mainPid: number;
+  private readonly isAlive: (pid: number) => boolean;
   private readonly generatedBy: string;
   private readonly now: () => number;
   /** Long operations (store population, generation, GC), one at a time per manager. */
@@ -149,7 +190,11 @@ export class ClaudeAgentShimManager {
   /** Writes of fast-opus-shim.json, so a toggle never waits behind a download. */
   private configQueue: Promise<unknown> = Promise.resolve();
   private readonly inflight = new Set<AbortController>();
-  /** The latest fastMode asked for in this session; wins over values captured before a long operation. */
+  /**
+   * The latest fastMode asked for in this window; wins over values captured before a long operation.
+   * Other windows and VS Code instances have their own manager: what they need to know is on disk
+   * (the disabled marker, this instance's fast mode file, installs.json under the store lock).
+   */
   private desiredFastMode: boolean | undefined;
 
   constructor(private readonly opts: ClaudeAgentShimManagerOptions) {
@@ -160,13 +205,34 @@ export class ClaudeAgentShimManager {
     this.processEnv = opts.processEnv ?? process.env;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.target = opts.sdkTarget === null ? undefined : (opts.sdkTarget ?? computeSdkTarget());
-    this.installKey = installKeyFor(opts.execPath ?? process.execPath);
+    const execPath = opts.execPath ?? process.execPath;
+    this.recordKey = instanceKeyFor(execPath, opts.userDataPath);
+    this.legacyKey = installKeyFor(execPath);
+    this.mainPid = opts.mainPid ?? mainPidFromEnv(this.processEnv) ?? process.ppid;
+    this.isAlive = opts.isAlive ?? pidAlive;
     this.generatedBy = `fast-opus@${opts.extensionVersion}`;
     this.now = opts.now ?? Date.now;
   }
 
   async status(): Promise<ShimStatus> {
     return this.computeStatus([]);
+  }
+
+  /**
+   * Changes whenever a window of this or another VS Code instance changed something status() reads
+   * from disk (Enable, Disable, a toggle, a regenerated shim, an agent host that started). Cheap: no
+   * process is started, unlike reading the user environment for status().
+   */
+  async changeStamp(): Promise<string> {
+    const files = [
+      shimConfigPath(this.shimRoot),
+      installsPath(this.shimRoot),
+      disabledMarkerPath(this.home),
+      instanceFilePath(this.shimRoot, this.recordKey),
+      loadedDirFor(this.shimRoot),
+    ];
+    const stamps = await Promise.all(files.map((file) => fsp.stat(file).then((st) => `${st.mtimeMs}:${st.size}`, () => '-')));
+    return stamps.join('|');
   }
 
   /** Ensure SDK in store -> generate shim -> set the user env var. Throws on failure or foreign override. */
@@ -180,6 +246,8 @@ export class ClaudeAgentShimManager {
       }
       const plan = await this.plan();
       this.desiredFastMode = options.fastMode ?? true;
+      // Enable is the one thing that ends a Disable, in whichever window either was run.
+      await clearDisabled(this.home);
       const source = await this.refreshStoreAndShim(plan, progress, signal, { regenerate: true, fastMode: true, sdkVersion: options.sdkVersion });
       signal.throwIfAborted();
       const extra: string[] = [];
@@ -200,10 +268,15 @@ export class ClaudeAgentShimManager {
   /**
    * fastMode=false immediately (not queued behind a download), abort any running setup or update,
    * then unset the env var only if it points at our shim root.
+   *
+   * Other windows and VS Code instances cannot be aborted from here, and one of them may be in the
+   * middle of regenerating the config with fast mode on. The marker written first stops them: the
+   * shim itself treats it as "off", and every writer of "fastMode": true checks for it.
    */
   async disable(): Promise<ShimStatus> {
     for (const controller of this.inflight) controller.abort(new Error('Fast mode for the Claude agent was disabled.'));
     this.desiredFastMode = false;
+    await markDisabled(this.home, this.now());
     await this.syncFastMode();
     return this.serialize(async () => {
       // Again, in case an aborted operation rewrote the config while unwinding.
@@ -228,8 +301,10 @@ export class ClaudeAgentShimManager {
   }
 
   /**
-   * Live toggle: the shim reads fast-opus-shim.json on every query()/startup(). Not queued behind long
-   * operations, and remembered so that a shim regenerated meanwhile uses it. No-op when no shim exists.
+   * Live toggle: the shim reads this instance's fast mode file and fast-opus-shim.json on every
+   * query()/startup(). Not queued behind long operations, and remembered so that a shim regenerated
+   * meanwhile uses it. No-op when no shim exists; after Disable (in any window) fast mode stays off
+   * until Enable.
    */
   setFastMode(on: boolean): Promise<void> {
     this.desiredFastMode = on;
@@ -284,23 +359,26 @@ export class ClaudeAgentShimManager {
       async () => {
         const previous = await readShimConfig(this.shimRoot);
         const installs = await readInstalls(this.shimRoot);
-        const mine = installs[this.installKey] ?? legacyRecord(previous);
+        const registered = installs[this.recordKey];
+        const mine = this.recordOf(installs, previous);
         const wanted = normalizeSdkSpec(o.sdkVersion ?? mine?.wanted);
+        const template = await readShimTemplate(this.shimRoot);
         const upToDate =
           !o.regenerate &&
           previous !== undefined &&
           previous.generatedBy === this.generatedBy &&
-          mine !== undefined &&
-          installs[this.installKey] !== undefined &&
-          (await pathExists(shimEntryFor(this.shimRoot))) &&
-          (await this.recordIsCurrent(mine, wanted, plan));
+          // The same Fast Claude version may still have written an older sdk.mjs (a development build).
+          template === SHIM_TEMPLATE &&
+          registered !== undefined &&
+          (await this.recordIsCurrent(registered, wanted, plan));
         let source: SdkSource | undefined;
         if (!upToDate) {
           if (!o.regenerate) {
             this.log.info(
               `[shim] updating shim: VS Code ships SDK ${plan.product.version}${wanted ? `, the setting asks for ${wanted}` : ''}, ` +
-                `this installation has ${mine?.sdkVersion || '(none)'}` +
-                (previous && previous.generatedBy !== this.generatedBy ? ` (generated by ${previous.generatedBy || 'unknown'})` : ''),
+                (registered ? `this VS Code has ${registered.sdkVersion} registered` : 'this VS Code is not registered yet') +
+                (previous && previous.generatedBy !== this.generatedBy ? ` (generated by ${previous.generatedBy || 'unknown'})` : '') +
+                (template !== undefined && template !== SHIM_TEMPLATE ? ` (shim revision ${template}, current ${SHIM_TEMPLATE})` : ''),
             );
           }
           // VS Code's own version is always there: it is what the shim falls back to.
@@ -311,18 +389,26 @@ export class ClaudeAgentShimManager {
           source = sdk.source;
           signal.throwIfAborted();
           progress?.('Generating the Claude Agent SDK shim...');
-          // The setting (or the latest toggle) decides; never a silent default of "on".
-          const fastMode = this.desiredFastMode ?? o.fastMode ?? previous?.fastMode ?? false;
-          await this.inConfigQueue(() =>
-            generateShim({
+          // The setting (or the latest toggle) decides; never a silent default of "on". Without either,
+          // what this instance last asked for, then the shared value.
+          const asked = this.desiredFastMode ?? o.fastMode;
+          const fastMode = asked ?? (await readInstanceFastMode(this.shimRoot, this.recordKey)) ?? previous?.fastMode ?? false;
+          // The record an older Fast Claude kept for this instance under the installation alone.
+          const legacy = installs[this.legacyKey];
+          const dropKeys = legacy !== undefined && this.isOwnLegacyRecord(legacy) ? [this.legacyKey] : [];
+          await this.updateConfig(async () => {
+            await generateShim({
+              home: this.home,
               shimRoot: this.shimRoot,
               sdkRoot: sdk.dir,
               sdkVersion: sdk.version,
               extensionVersion: this.opts.extensionVersion,
-              fastMode,
+              // Never "on" after Disable, also not for the moment until applyFastMode below.
+              fastMode: fastMode && !(await isDisabled(this.home)),
               target: plan.target,
               storeRoot: storeRootFor(this.home),
-              installKey: this.installKey,
+              installKey: this.recordKey,
+              dropKeys,
               ...(choice.copy ? { fallbackSdkRoot: store.dir } : {}),
               install: {
                 ...(choice.copy ? { marker: choice.copy.marker } : {}),
@@ -330,23 +416,47 @@ export class ClaudeAgentShimManager {
                 ...(choice.note ? { note: choice.note } : {}),
                 ...(choice.checkedAt ? { checkedAt: choice.checkedAt } : {}),
                 sha256: plan.sha256,
-                vscodeCacheRoot: path.join(this.opts.userDataPath, 'agent-host', 'sdk-cache', 'claude'),
+                shippedVersion: plan.product.version,
+                vscodeCacheRoot: this.vscodeCacheRoot(),
                 appRoot: this.opts.appRoot,
               },
               installs,
               now: this.now,
-            }),
-          );
+            });
+            await this.applyFastMode(fastMode, asked !== undefined);
+          });
           // A toggle during a long download wins over the value captured above.
           if (this.desiredFastMode !== undefined && this.desiredFastMode !== fastMode) await this.syncFastMode();
-        } else if (this.now() - Date.parse(installs[this.installKey].seenAt) > SEEN_REFRESH_MS) {
-          await writeInstalls(this.shimRoot, { ...installs, [this.installKey]: { ...installs[this.installKey], seenAt: new Date(this.now()).toISOString() } });
+        } else if (this.now() - Date.parse(registered.seenAt) > SEEN_REFRESH_MS) {
+          await writeInstalls(this.shimRoot, { ...installs, [this.recordKey]: { ...registered, seenAt: new Date(this.now()).toISOString() } });
         }
         await this.gc(plan, [previous?.sdkVersion, mine?.sdkVersion]);
         return source;
       },
-      { signal, log: this.log, ...(this.opts.lockStaleMs !== undefined ? { staleMs: this.opts.lockStaleMs } : {}) },
+      {
+        signal,
+        log: this.log,
+        onWait: () => progress?.('Waiting for another VS Code window to finish updating the Claude Agent SDK...'),
+        ...(this.opts.lockStaleMs !== undefined ? { staleMs: this.opts.lockStaleMs } : {}),
+      },
     );
+  }
+
+  private vscodeCacheRoot(): string {
+    return path.join(this.opts.userDataPath, 'agent-host', 'sdk-cache', 'claude');
+  }
+
+  /** A record keyed by the installation alone belongs to this instance when it names this user data dir (or none). */
+  private isOwnLegacyRecord(record: InstallRecord): boolean {
+    return record.vscodeCacheRoot === undefined || samePath(record.vscodeCacheRoot, this.vscodeCacheRoot());
+  }
+
+  /** This instance's record; before it has one, what the shim falls back to for it. */
+  private recordOf(installs: Record<string, InstallRecord>, config: ShimConfig | undefined): InstallRecord | undefined {
+    const own = installs[this.recordKey];
+    if (own) return own;
+    const legacy = installs[this.legacyKey];
+    return legacy !== undefined && this.isOwnLegacyRecord(legacy) ? legacy : legacyRecord(config);
   }
 
   private serialize<T>(fn: () => Promise<T>): Promise<T> {
@@ -378,10 +488,23 @@ export class ClaudeAgentShimManager {
     return run;
   }
 
+  /**
+   * For whatever reads fast-opus-shim.json and writes it back. In this window's config queue, and
+   * under a lock of its own between windows: a toggle in one window must not write back the config
+   * it read just before another window regenerated it. Held for a few file writes only, so a toggle
+   * still never waits behind a download (that is the store lock).
+   */
+  private updateConfig<T>(fn: () => Promise<T>): Promise<T> {
+    return this.inConfigQueue(() =>
+      withDirLock(path.join(this.home, 'config.lock'), fn, { pollMs: 20, heartbeatMs: 2_000, staleMs: CONFIG_LOCK_STALE_MS, isAlive: this.isAlive }),
+    );
+  }
+
   /** Writes the latest desired fastMode (in the config queue, so the last request always wins). */
   private syncFastMode(): Promise<void> {
-    return this.inConfigQueue(async () => {
-      if (this.desiredFastMode !== undefined) await this.writeFastMode(this.desiredFastMode);
+    if (this.desiredFastMode === undefined) return this.inConfigQueue(async () => undefined);
+    return this.updateConfig(async () => {
+      if (this.desiredFastMode !== undefined) await this.applyFastMode(this.desiredFastMode, true);
     });
   }
 
@@ -415,6 +538,9 @@ export class ClaudeAgentShimManager {
   private async recordIsCurrent(mine: InstallRecord, wanted: string, plan: SdkPlan): Promise<boolean> {
     if ((mine.wanted ?? '') !== wanted) return false;
     const shipped = plan.product.version;
+    // Also heals a record an older Fast Claude rewrote without this field (the shim uses it for
+    // VS Code instances that have no record of their own).
+    if (mine.shippedVersion !== shipped) return false;
     if (mine.marker !== undefined) {
       if (compareVersions(mine.sdkVersion, shipped) <= 0) return false;
       if (!(await isHealthySdkDir(mine.sdkPath, mine.marker, plan.target))) return false;
@@ -484,16 +610,24 @@ export class ClaudeAgentShimManager {
   }
 
   /**
-   * Keeps the version VS Code ships, the one this installation chose, the versions in use before this run (this
-   * installation's previous one and the shim's default: a running agent host may still spawn their
-   * binaries), and every version another recently seen installation registered.
+   * Keeps the version VS Code ships, the one this instance chose, the versions in use before this run
+   * (this instance's previous one and the shim's default), every version another recently seen VS Code
+   * instance registered, and every version a running agent host has loaded: each VS Code instance has
+   * its own agent host, which keeps spawning the claude binary of the copy it imported until it exits.
    */
   private async gc(plan: SdkPlan, previousVersions: ReadonlyArray<string | undefined>): Promise<void> {
     try {
       const keep = new Set([plan.product.version]);
       for (const v of previousVersions) if (v) keep.add(v);
-      for (const record of Object.values(await readInstalls(this.shimRoot))) {
+      const installs = await readInstalls(this.shimRoot);
+      for (const record of Object.values(installs)) {
         if (this.now() - Date.parse(record.seenAt) <= INSTALL_RECORD_TTL_MS) keep.add(record.sdkVersion);
+      }
+      await pruneInstanceFastModes(this.shimRoot, new Set([this.recordKey, ...Object.keys(installs)]));
+      for (const loaded of await readLoaded(this.shimRoot)) {
+        if (this.loadedInUse(loaded)) keep.add(loaded.sdkVersion);
+        // Its process is gone without removing it (VS Code ends the agent host without an exit event).
+        else await fsp.rm(loaded.file, { force: true }).catch(() => undefined);
       }
       await gcStore(this.home, keep, this.log, 2, this.now());
     } catch (err) {
@@ -501,15 +635,57 @@ export class ClaudeAgentShimManager {
     }
   }
 
-  private async writeFastMode(on: boolean): Promise<void> {
-    const config = await readShimConfig(this.shimRoot);
-    if (!config) {
+  private loadedInUse(loaded: LoadedRecord): boolean {
+    if (loaded.host !== undefined && loaded.host !== os.hostname()) {
+      const age = this.now() - Date.parse(loaded.at);
+      return !(age > REMOTE_LOADED_TTL_MS);
+    }
+    // Process ids are reused. An agent host cannot outlive the main process of its VS Code, so a
+    // record whose main process is gone is stale even when its own pid names a process again.
+    return this.isAlive(loaded.pid) && (loaded.mainPid === undefined || this.isAlive(loaded.mainPid));
+  }
+
+  /** What the running agent host of this VS Code instance has loaded: the newest record of a live child of the same main process. */
+  private async loadedHere(): Promise<LoadedRecord | undefined> {
+    let found: LoadedRecord | undefined;
+    for (const loaded of await readLoaded(this.shimRoot)) {
+      if (loaded.mainPid !== this.mainPid && loaded.ppid !== this.mainPid) continue;
+      if (loaded.host !== undefined && loaded.host !== os.hostname()) continue;
+      if (!this.loadedInUse(loaded)) continue;
+      if (!found || Date.parse(loaded.at) > Date.parse(found.at)) found = loaded;
+    }
+    return found;
+  }
+
+  /**
+   * Fast mode for this VS Code instance. `own`: record it as what this instance asked for, in its
+   * own file, which its agent host prefers; instances with other settings keep theirs. The shared
+   * config follows too: it is what instances without a file, and shims loaded before that file
+   * existed, go by.
+   *
+   * After Disable the shared value is never "on". Disable writes its marker first and the config
+   * second, without a lock; so having written "on", look for the marker once more and take it back.
+   * Whichever way the two interleave, the config ends up off.
+   */
+  private async applyFastMode(on: boolean, own: boolean): Promise<void> {
+    if (!(await readShimConfig(this.shimRoot))) {
       this.log.trace(`[shim] setFastMode(${on}): no shim config, nothing to do`);
       return;
     }
-    if (config.fastMode === on) return;
-    const next: ShimConfig = { ...config, fastMode: on };
-    await writeShimConfig(this.shimRoot, next);
+    if (own && (await readInstanceFastMode(this.shimRoot, this.recordKey)) !== on) {
+      await writeInstanceFastMode(this.shimRoot, this.recordKey, on);
+      this.log.info(`[shim] fastMode=${on} for this VS Code instance`);
+    }
+    const shared = on && !(await isDisabled(this.home));
+    await this.writeSharedFastMode(shared);
+    if (shared && (await isDisabled(this.home))) await this.writeSharedFastMode(false);
+  }
+
+  private async writeSharedFastMode(on: boolean): Promise<void> {
+    // Read right before the write: another window may have regenerated the config meanwhile.
+    const config = await readShimConfig(this.shimRoot);
+    if (!config || config.fastMode === on) return;
+    await writeShimConfig(this.shimRoot, { ...config, fastMode: on });
     this.log.info(`[shim] fastMode=${on}`);
   }
 
@@ -535,7 +711,10 @@ export class ClaudeAgentShimManager {
     }
     const procValue = this.processEnv[SDK_ROOT_ENV_VAR] || undefined;
     const config = await readShimConfig(this.shimRoot);
-    const record = (await readInstalls(this.shimRoot))[this.installKey] ?? legacyRecord(config);
+    const record = this.recordOf(await readInstalls(this.shimRoot), config);
+    const loaded = await this.loadedHere();
+    const fastMode =
+      config !== undefined && !(await isDisabled(this.home)) && ((await readInstanceFastMode(this.shimRoot, this.recordKey)) ?? config.fastMode);
 
     // A version newer than VS Code's, put there on purpose: not a mismatch.
     const chosen = record?.marker !== undefined && (expectedSdkVersion === undefined || compareVersions(record.sdkVersion, expectedSdkVersion) > 0);
@@ -568,13 +747,15 @@ export class ClaudeAgentShimManager {
       if (record?.note) problems.push(record.note);
     }
 
-    const lastActivity = await readLastShimActivity(this.shimRoot);
+    // shim.log is shared by every VS Code instance; show what this instance's agent host did.
+    const lastActivity = await readLastShimActivity(this.shimRoot, loaded?.pid);
     return {
       state,
       platformSupported: this.target !== undefined && this.envVar.automatic !== false,
-      fastMode: config?.fastMode ?? false,
+      fastMode,
       ...(expectedSdkVersion ? { expectedSdkVersion } : {}),
       ...(record?.sdkVersion ? { shimSdkVersion: record.sdkVersion } : {}),
+      ...(loaded ? { loadedSdkVersion: loaded.sdkVersion } : {}),
       ...(record?.wanted ? { wantedSdkVersion: record.wanted } : {}),
       ...(chosen ? { sdkChosen: true } : {}),
       ...(this.target ? { sdkTarget: this.target } : {}),

@@ -166,6 +166,12 @@ describe('status wording', () => {
     assert.equal(describeSdkVersions(shimStatus({ shimSdkVersion: '0.3.304', expectedSdkVersion: '0.3.304' })), 'shim 0.3.304, VS Code expects 0.3.304');
     assert.match(describeSdkVersions(shimStatus({ shimSdkVersion: '0.3.304', expectedSdkVersion: '0.3.304', wantedSdkVersion: '0.3.300' })) ?? '', /nothing newer in use/);
     assert.equal(describeSdkVersions(shimStatus()), undefined);
+    // One agent host serves every window and keeps the copy it started with.
+    assert.equal(
+      describeSdkVersions(shimStatus({ ...versions, sdkChosen: true, wantedSdkVersion: 'latest', loadedSdkVersion: '0.3.304' })),
+      'shim 0.3.352 (setting fastOpus.claudeAgent.sdkVersion = latest), VS Code ships 0.3.304; this VS Code has 0.3.304 loaded until you quit it completely and start it again',
+    );
+    assert.doesNotMatch(describeSdkVersions(shimStatus({ ...versions, sdkChosen: true, loadedSdkVersion: '0.3.352' })) ?? '', /loaded/);
     assert.match(describeLastRequest({ at: 0, model: 'claude-opus-4-8', requestedSpeed: 'fast', observedSpeed: 'standard' }) ?? '', /answered by claude-opus-4-8/);
     assert.doesNotMatch(describeLastRequest({ at: 0, model: 'claude-opus-5-5', requestedSpeed: 'fast', observedSpeed: 'fast' }) ?? '', /answered by/);
     const fable = { at: 0, model: 'claude-fable-5-2', requestedModel: 'claude-fable-5-2', requestedSpeed: 'fast', observedSpeed: 'fast' } as const;

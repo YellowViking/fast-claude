@@ -4,7 +4,7 @@ import { API_KEY_ENV_VAR, ApiKeyEnv } from './apiKeyEnv';
 import { SDK_ROOT_ENV_VAR, createDefaultUserEnvVar, type UserEnvVar } from './envVar';
 import { samePath } from './fsUtil';
 import { defaultFastOpusHome } from './paths';
-import { readShimConfig, shimRootFor, writeShimConfig } from './shimFiles';
+import { clearInstanceFastModes, markDisabled, readShimConfig, shimRootFor, writeShimConfig } from './shimFiles';
 
 export interface UninstallDeps {
   home?: string;
@@ -17,7 +17,9 @@ export interface UninstallDeps {
  * Claude set it, takes Fast Claude's entries out of Claude Code's settings file (without the
  * extension nothing serves the proxy address, so Claude Code could not reach the API), and turns
  * fastMode off in the shim config. Shim files are kept: the still-running
- * VS Code may point at them until it restarts.
+ * VS Code may point at them until it restarts. Other VS Code installations that still have Fast
+ * Claude share these files; the "disabled" marker keeps them from turning fast mode back on until
+ * one of them runs Enable.
  * Never throws; returns the lines it printed.
  */
 export async function runUninstall(deps: UninstallDeps = {}): Promise<string[]> {
@@ -68,7 +70,11 @@ export async function runUninstall(deps: UninstallDeps = {}): Promise<string[]> 
     try {
       const config = await readShimConfig(shimRoot);
       if (config) {
+        // The marker first, as Disable does: a window that is regenerating the config right now sees it.
+        await markDisabled(home);
         if (config.fastMode) await writeShimConfig(shimRoot, { ...config, fastMode: false });
+        // This VS Code's own value would outlive its Fast Claude. Others write theirs again at their next start.
+        await clearInstanceFastModes(shimRoot);
         print(`fast-opus: Claude agent fast mode turned off in ${shimRoot}; shim files kept until VS Code restarts.`);
       } else {
         print('fast-opus: no Claude agent shim config found.');
