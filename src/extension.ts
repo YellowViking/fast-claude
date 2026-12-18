@@ -3,6 +3,9 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { createFastOpusApi, type FastOpusApi } from './api';
+import { ClaudeCodeFastModels } from './claudeCode/fastModels';
+import { FastProxy } from './claudeCode/proxy';
+import { ClaudeCodeSettings } from './claudeCode/settings';
 import { API_KEY_SECRET, COMMANDS, registerCommands, type CommandHost } from './commands';
 import {
   CONFIG_SECTION,
@@ -19,8 +22,10 @@ import { describeError, type Logger } from './log';
 import { createOutputLogger } from './outputLog';
 import { hasOnboardingWork, planOnboarding } from './onboarding';
 import { registerFastOpusProvider, type ProviderHandle } from './provider';
+import { DEFAULT_BASE_URL } from './provider/types';
 import { ApiKeyEnv, ClaudeAgentShimManager, createDefaultUserEnvVar, defaultFastOpusHome, type ShimStatus, type UserEnvVar } from './shim';
 import { FastOpusStatusBar } from './statusBar';
+import { describeClaudeCodeFastModels } from './statusText';
 import { userDataPathFromGlobalStorage } from './hostPaths';
 
 /**
@@ -47,6 +52,8 @@ const BACKGROUND_UPKEEP_TIMEOUT_MS = 30 * 60_000;
 const FOCUS_REFRESH_MS = 30_000;
 /** A focused window looks for new usage in Claude Code's session logs this often. */
 const COST_SCAN_MS = 60_000;
+/** How often a window checks that the proxy Claude Code's settings file points at is being served. */
+const PROXY_CHECK_MS = 10_000;
 /** globalState flag: the one-time offer to run Set Up was shown. */
 const SETUP_OFFERED_KEY = 'fastOpus.setupOffered';
 
@@ -55,6 +62,10 @@ class FastOpusController implements CommandHost, vscode.Disposable {
   readonly cost: CostTracker;
   readonly shim: ClaudeAgentShimManager;
   readonly keyEnv: ApiKeyEnv;
+  readonly claudeCode: ClaudeCodeFastModels;
+  private readonly proxy: FastProxy;
+  private readonly proxyTimer: NodeJS.Timeout;
+  private proxyProblemShown = false;
   private readonly statusBar: FastOpusStatusBar;
   private readonly disposables: vscode.Disposable[] = [];
   /** Aborted on deactivate, so a background download does not outlive the extension host. */
@@ -92,16 +103,30 @@ class FastOpusController implements CommandHost, vscode.Disposable {
     });
 
     const envVar = testMode ? createMemoryUserEnvVar() : createDefaultUserEnvVar();
+    const extensionVersion = String((context.extension.packageJSON as { version?: unknown }).version ?? '0.0.0');
     this.shim = new ClaudeAgentShimManager({
       log,
       appRoot: vscode.env.appRoot,
       userDataPath: userDataPathFromGlobalStorage(context.globalStorageUri.fsPath),
       logsDir: context.logUri.fsPath,
-      extensionVersion: String((context.extension.packageJSON as { version?: unknown }).version ?? '0.0.0'),
+      extensionVersion,
       home,
       envVar,
     });
     this.keyEnv = new ApiKeyEnv(home, envVar);
+
+    // Claude Code's requests go to the public API, as they did before the proxy was put in between.
+    this.proxy = new FastProxy({ getUpstream: () => DEFAULT_BASE_URL, log, version: extensionVersion });
+    this.claudeCode = new ClaudeCodeFastModels({
+      // Extension tests use a settings file of their own and a free port, never ~/.claude or the real port.
+      settings: new ClaudeCodeSettings(testMode ? { home, file: path.join(home, 'claude', 'settings.json'), processEnv: {} } : { home }),
+      proxy: this.proxy,
+      log,
+      ...(testMode ? { ports: [0] } : {}),
+    });
+    // Also takes the port over when the VS Code window that served it has closed.
+    this.proxyTimer = setInterval(() => void this.checkClaudeCodeProxy(), PROXY_CHECK_MS);
+    this.proxyTimer.unref();
 
     this.statusBar = new FastOpusStatusBar(
       {
@@ -143,6 +168,8 @@ class FastOpusController implements CommandHost, vscode.Disposable {
   /** Background upkeep after activation. Never throws. */
   async startBackgroundTasks(): Promise<void> {
     void this.refreshCost();
+    // First: Claude Code cannot reach the API until the proxy its settings file names is up.
+    void this.checkClaudeCodeProxy();
     try {
       const status = await this.refreshShimStatus();
       // 'error' is included on purpose: missing or damaged shim/store files leave the Claude agent
@@ -165,12 +192,37 @@ class FastOpusController implements CommandHost, vscode.Disposable {
     void this.offerSetupOnce();
   }
 
+  /**
+   * Keeps the proxy up while Claude Code's settings file points at it. When the proxy cannot start,
+   * Claude Code cannot reach the API at all, so that is reported once, with the repair. Never throws.
+   */
+  private async checkClaudeCodeProxy(): Promise<void> {
+    try {
+      const state = await this.claudeCode.reconcile();
+      if (state?.kind !== 'port-busy' && state?.kind !== 'error') {
+        this.proxyProblemShown = false;
+        return;
+      }
+      if (this.proxyProblemShown) return;
+      this.proxyProblemShown = true;
+      const choice = await vscode.window.showWarningMessage(`Fast Claude, Claude Code: ${describeClaudeCodeFastModels(await this.claudeCode.status())}`, 'Repair');
+      if (choice === 'Repair') await vscode.commands.executeCommand(COMMANDS.claudeCodeEnable);
+    } catch (err) {
+      this.log.warn(`Could not check the Claude Code proxy: ${describeError(err)}`);
+    }
+  }
+
   /** Once per user: a notification whose button runs the one-step setup. Never throws. */
   private async offerSetupOnce(): Promise<void> {
     try {
       if (this.context.extensionMode === vscode.ExtensionMode.Test || this.context.globalState.get(SETUP_OFFERED_KEY)) return;
-      const [shim, keyEnv, key] = await Promise.all([this.refreshShimStatus(), this.keyEnv.status(), this.context.secrets.get(API_KEY_SECRET)]);
-      if (!hasOnboardingWork(planOnboarding({ hasStoredKey: key !== undefined, keyEnv, shim }))) return;
+      const [shim, keyEnv, key, claudeCode] = await Promise.all([
+        this.refreshShimStatus(),
+        this.keyEnv.status(),
+        this.context.secrets.get(API_KEY_SECRET),
+        this.claudeCode.status(),
+      ]);
+      if (!hasOnboardingWork(planOnboarding({ hasStoredKey: key !== undefined, keyEnv, shim, claudeCode: claudeCode.settings }))) return;
       await this.context.globalState.update(SETUP_OFFERED_KEY, true);
       const choice = await vscode.window.showInformationMessage(
         "Fast Claude: set up your API key, VS Code's Claude agent and Claude Code in one step?",
@@ -237,6 +289,8 @@ class FastOpusController implements CommandHost, vscode.Disposable {
   dispose(): void {
     this.lifetime.abort(new Error('Fast Claude is shutting down.'));
     clearInterval(this.costScanTimer);
+    clearInterval(this.proxyTimer);
+    this.proxy.dispose();
     for (const d of this.disposables.splice(0).reverse()) {
       try {
         d.dispose();

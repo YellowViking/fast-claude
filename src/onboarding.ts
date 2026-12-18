@@ -1,5 +1,7 @@
 // What "Fast Claude: Set Up" has to do, decided from the current state, and how it is worded.
 // VS Code-free so it can be unit-tested.
+import type { ClaudeCodeSettingsStatus } from './claudeCode/settings';
+import { DEFAULT_BASE_URL } from './provider/types';
 import { API_KEY_ENV_VAR, SDK_ROOT_ENV_VAR, type ApiKeyEnvStatus, type ShareResult, type ShimStatus } from './shim';
 
 export interface OnboardingState {
@@ -7,6 +9,7 @@ export interface OnboardingState {
   hasStoredKey: boolean;
   keyEnv: ApiKeyEnvStatus;
   shim: Pick<ShimStatus, 'state' | 'sdkTarget'>;
+  claudeCode: Pick<ClaudeCodeSettingsStatus, 'state' | 'file'>;
 }
 
 export interface OnboardingPlan {
@@ -16,8 +19,17 @@ export interface OnboardingPlan {
   shareKey: boolean;
   /** Set up the Claude agent shim. */
   enableShim: boolean;
+  /** Add the fast models, the proxy address and the sign-in entry to Claude Code's settings file. */
+  claudeCode: boolean;
+  /** With `claudeCode`: also sign Claude Code in with the key from the environment. */
+  claudeCodeSignIn: boolean;
   /** Only a full VS Code restart applies what is, or will be, in the user environment. */
   needsRestart: boolean;
+}
+
+/** The sign-in entry reads ANTHROPIC_API_KEY from the user environment, so it is added only when the variable is there. */
+export function wantsClaudeCodeSignIn(keyEnv: ApiKeyEnvStatus): boolean {
+  return keyEnv.user !== 'absent';
 }
 
 export function planOnboarding(state: OnboardingState): OnboardingPlan {
@@ -28,16 +40,37 @@ export function planOnboarding(state: OnboardingState): OnboardingPlan {
   const shareKey = keyEnv.automatic && !keyInEnvironment;
   // 'error' is left to Repair, and a foreign override is never touched.
   const enableShim = shim.sdkTarget !== undefined && (shim.state === 'not-installed' || shim.state === 'disabled-pending-restart');
+  // Only a file Fast Claude can change safely: not one that already sends Claude Code elsewhere or is not valid JSON.
+  const claudeCode = state.claudeCode.state === 'off';
   return {
     askForKey,
     shareKey,
     enableShim,
+    claudeCode,
+    claudeCodeSignIn: claudeCode && (shareKey || wantsClaudeCodeSignIn(keyEnv)),
     needsRestart: shareKey || enableShim || shim.state === 'pending-restart' || (keyEnv.user !== 'absent' && !keyEnv.inProcess),
   };
 }
 
 export function hasOnboardingWork(plan: OnboardingPlan): boolean {
-  return plan.askForKey || plan.shareKey || plan.enableShim;
+  return plan.askForKey || plan.shareKey || plan.enableShim || plan.claudeCode;
+}
+
+/** Everything adding the fast models to Claude Code changes, for a confirmation dialog. */
+export function describeClaudeCodeStep(file: string, signIn: boolean): string {
+  return (
+    "Add four fast models to Claude Code's model picker: Opus 5.5 and Fable 5.2 in fast mode, each with the regular and with a 1M context window " +
+    '(fast-mode pricing, $8/$40 and $16/$80 per MTok). ' +
+    `This edits ${file}: it adds the four rows and points ANTHROPIC_BASE_URL at a local proxy (127.0.0.1) that runs inside VS Code` +
+    (signIn
+      ? `, and it adds an apiKeyHelper that signs Claude Code in with ${API_KEY_ENV_VAR} from the environment (the key itself is not written to the file). `
+      : '. ') +
+    `The proxy forwards every request unchanged to ${DEFAULT_BASE_URL}, except that it sends the fast rows as the real model with speed "fast". ` +
+    "It does that whatever Claude Code's own fast-mode setting for your organization says. " +
+    "Claude Code (extension and command line) and VS Code's Claude agent read the same file: they all get the rows, " +
+    'and they reach the API only while a VS Code window with Fast Claude enabled is open. ' +
+    '"Fast Claude: Remove Fast Models from Claude Code" takes the entries out again.'
+  );
 }
 
 /** The confirmation text: every change the plan makes, including where the key ends up. */
@@ -48,9 +81,10 @@ export function describeOnboardingPlan(plan: OnboardingPlan, state: OnboardingSt
   }
   if (plan.shareKey) {
     steps.push(
-      `Set the user environment variable ${API_KEY_ENV_VAR} to that key, so VS Code's Claude agent and the Claude Code extension can use it. ` +
-        'The variable is stored unencrypted in your user profile. Every program you run can read it and bill requests to the key, ' +
-        'and Claude Code then uses the key instead of a claude.ai sign-in. "Fast Claude: Clear Anthropic API Key" removes it again.',
+      `Set the user environment variable ${API_KEY_ENV_VAR} to that key, so VS Code's Claude agent can use it` +
+        (plan.claudeCodeSignIn ? ' (Claude Code reads it through the sign-in entry below). ' : '. ') +
+        'The variable is stored unencrypted in your user profile. Every program you run can read it and bill requests to the key. ' +
+        '"Fast Claude: Clear Anthropic API Key" removes it again.',
     );
   }
   if (plan.enableShim) {
@@ -60,6 +94,12 @@ export function describeOnboardingPlan(plan: OnboardingPlan, state: OnboardingSt
           ? `This sets the user environment variable ${SDK_ROOT_ENV_VAR} for every VS Code installation of your user. `
           : `You then set the environment variable ${SDK_ROOT_ENV_VAR} yourself (Fast Claude shows the exact step). `) +
         '"Fast Claude: Disable Fast Mode for Claude Agent" turns it off again.',
+    );
+  }
+  if (plan.claudeCode) {
+    steps.push(
+      describeClaudeCodeStep(state.claudeCode.file, plan.claudeCodeSignIn) +
+        (plan.claudeCodeSignIn ? ' Claude Code then uses the key instead of a claude.ai sign-in.' : ''),
     );
   }
   const notes: string[] = [];

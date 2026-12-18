@@ -1,18 +1,30 @@
 // Command handlers and the "Show Status" quick pick.
 import * as vscode from 'vscode';
+import type { ClaudeCodeFastModels, ClaudeCodeStatus } from './claudeCode/fastModels';
 import { CONFIG_SECTION, SETTINGS, readClaudeAgentFastMode, readProviderConfig } from './config';
 import type { CostTracker } from './costTracker';
 import { describeError, type Logger } from './log';
 import type { BenchmarkResult, ProviderHandle } from './provider';
 import { DEFAULT_BASE_URL } from './provider/types';
-import { describeOnboardingPlan, describeShareResult, hasOnboardingWork, planOnboarding, type OnboardingState } from './onboarding';
+import {
+  describeClaudeCodeStep,
+  describeOnboardingPlan,
+  describeShareResult,
+  hasOnboardingWork,
+  planOnboarding,
+  wantsClaudeCodeSignIn,
+  type OnboardingState,
+} from './onboarding';
 import { redactSecrets } from './redact';
 import { API_KEY_ENV_VAR, SDK_ROOT_ENV_VAR, type ApiKeyEnv, type ClaudeAgentShimManager, type ShimStatus } from './shim';
 import {
   COST_SOURCE_LABELS,
+  describeClaudeCodeFastModels,
+  describeClaudeCodeSignIn,
   describeCostBucket,
   describeKeyEnv,
   describeLastRequest,
+  describeProxyRequest,
   describeShimActivity,
   describeShimState,
   describeSourceCost,
@@ -27,6 +39,8 @@ export const COMMANDS = {
   claudeAgentEnable: 'fastOpus.claudeAgent.enable',
   claudeAgentDisable: 'fastOpus.claudeAgent.disable',
   claudeAgentRepair: 'fastOpus.claudeAgent.repair',
+  claudeCodeEnable: 'fastOpus.claudeCode.enable',
+  claudeCodeDisable: 'fastOpus.claudeCode.disable',
   testFastMode: 'fastOpus.testFastMode',
   benchmark: 'fastOpus.benchmark',
   resetCost: 'fastOpus.resetCost',
@@ -46,6 +60,7 @@ export interface CommandHost {
   readonly cost: CostTracker;
   readonly shim: ClaudeAgentShimManager;
   readonly keyEnv: ApiKeyEnv;
+  readonly claudeCode: ClaudeCodeFastModels;
   /** Re-reads the shim status and updates the status bar. */
   refreshShimStatus(): Promise<ShimStatus>;
   /** Brings the estimated cost up to date, including usage from Claude Code's session logs. Never rejects. */
@@ -70,6 +85,8 @@ export function registerCommands(host: CommandHost): vscode.Disposable[] {
     run(COMMANDS.claudeAgentEnable, () => enableClaudeAgent(host)),
     run(COMMANDS.claudeAgentDisable, () => disableClaudeAgent(host)),
     run(COMMANDS.claudeAgentRepair, () => repairClaudeAgent(host)),
+    run(COMMANDS.claudeCodeEnable, () => enableClaudeCode(host)),
+    run(COMMANDS.claudeCodeDisable, () => disableClaudeCode(host)),
     run(COMMANDS.testFastMode, () => testFastMode(host)),
     run(COMMANDS.benchmark, () => benchmark(host)),
     run(COMMANDS.resetCost, () => resetCost(host)),
@@ -126,6 +143,8 @@ async function clearApiKey(host: CommandHost): Promise<void> {
   const result = await host.keyEnv.unshare();
   if (result === 'removed') {
     host.log.info(`Removed the user environment variable ${API_KEY_ENV_VAR}.`);
+    // Claude Code's sign-in entry reads that variable; without it the entry would only fail.
+    await host.claudeCode.setSignIn(false).catch((err) => host.log.warn(`Could not remove Claude Code's sign-in entry: ${describeError(err)}`));
     void vscode.window.showInformationMessage(
       `Fast Claude: stored API key removed, and ${API_KEY_ENV_VAR} removed from your user environment. ` +
         'VS Code keeps the key in memory until you quit it completely and start it again.',
@@ -139,9 +158,16 @@ async function clearApiKey(host: CommandHost): Promise<void> {
 
 // --- One-step setup ---------------------------------------------------------------------------
 
-async function readOnboardingState(host: CommandHost): Promise<OnboardingState & { shim: ShimStatus; key: string | undefined }> {
-  const [shim, keyEnv, key] = await Promise.all([host.refreshShimStatus(), host.keyEnv.status(), host.context.secrets.get(API_KEY_SECRET)]);
-  return { hasStoredKey: key !== undefined, keyEnv, shim, key };
+type FullState = OnboardingState & { shim: ShimStatus; key: string | undefined; claudeCodeStatus: ClaudeCodeStatus };
+
+async function readOnboardingState(host: CommandHost): Promise<FullState> {
+  const [shim, keyEnv, key, claudeCodeStatus] = await Promise.all([
+    host.refreshShimStatus(),
+    host.keyEnv.status(),
+    host.context.secrets.get(API_KEY_SECRET),
+    host.claudeCode.status(),
+  ]);
+  return { hasStoredKey: key !== undefined, keyEnv, shim, key, claudeCode: claudeCodeStatus.settings, claudeCodeStatus };
 }
 
 /** The agent host and other extensions read their environment once, so only quitting VS Code applies it. */
@@ -151,8 +177,9 @@ async function offerQuit(message: string, detail: string): Promise<void> {
 }
 
 /**
- * Stores the API key, shares it with VS Code's Claude agent and the Claude Code extension through
- * the user environment, and turns on fast mode for the Claude agent, after one confirmation.
+ * Stores the API key, shares it with VS Code's Claude agent and Claude Code through the user
+ * environment, turns on fast mode for the Claude agent and adds the fast models to Claude Code,
+ * after one confirmation.
  */
 async function setup(host: CommandHost): Promise<void> {
   const state = await readOnboardingState(host);
@@ -175,6 +202,20 @@ async function setup(host: CommandHost): Promise<void> {
     // No "name: value" shape here: the log redacts whatever follows a key name and a colon.
     host.log.info(`Setup: user environment variable ${API_KEY_ENV_VAR} ${result}`);
     if (result !== 'set') notes.push(describeShareResult(result));
+    // Fast models that were added before there was a key get their sign-in entry now.
+    if (result === 'set' && !plan.claudeCode) {
+      await host.claudeCode.setSignIn(true).catch((err) => host.log.warn(`Could not add Claude Code's sign-in entry: ${describeError(err)}`));
+    }
+  }
+  if (plan.claudeCode) {
+    // The other steps stand on their own, so a settings file that cannot be written does not undo them.
+    try {
+      await host.claudeCode.enable(plan.claudeCodeSignIn);
+      notes.push(CLAUDE_CODE_NEW_SESSIONS_HINT);
+    } catch (err) {
+      host.log.error('Setup: could not add the fast models to Claude Code', err);
+      notes.push(`The fast models were not added to Claude Code: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+    }
   }
   // Also reports a shim that Set Up leaves alone (damaged, or a developer override).
   const shim = plan.enableShim ? await setUpShim(host) : await host.refreshShimStatus();
@@ -404,6 +445,44 @@ async function repairClaudeAgent(host: CommandHost): Promise<void> {
   void vscode.window.showInformationMessage(`Fast Claude: the Claude agent shim was verified and regenerated.${restart}`);
 }
 
+// --- Claude Code fast models ------------------------------------------------------------------
+
+const CLAUDE_CODE_NEW_SESSIONS_HINT =
+  'The fast models are in the model picker of Claude Code sessions started from now on (run "Developer: Reload Window" if the picker still shows the old list).';
+
+async function enableClaudeCode(host: CommandHost): Promise<void> {
+  const [before, keyEnv] = await Promise.all([host.claudeCode.status(), host.keyEnv.status()]);
+  const { settings } = before;
+  if (settings.state === 'blocked' || settings.state === 'unreadable' || settings.state === 'unsupported') {
+    void vscode.window.showWarningMessage(`Fast Claude cannot add the fast models to Claude Code. ${settings.problem ?? ''}`.trim());
+    return;
+  }
+  const signIn = wantsClaudeCodeSignIn(keyEnv);
+  // Already added: run again as the repair (restart the proxy, or move it to a free port), without asking.
+  if (settings.state === 'off') {
+    const detail =
+      describeClaudeCodeStep(settings.file, signIn) +
+      (signIn ? '' : `\n\n${API_KEY_ENV_VAR} is not in your user environment, so Claude Code keeps its own sign-in. "Fast Claude: Set Up" adds the key.`);
+    const confirm = await vscode.window.showInformationMessage('Add the fast models to Claude Code?', { modal: true, detail }, 'Add');
+    if (confirm !== 'Add') return;
+  }
+  const after = await host.claudeCode.enable(signIn);
+  const restart = after.settings.signIn === 'helper' && !keyEnv.inProcess ? ` Claude Code signs in with the key after a restart: ${RESTART_HINT}` : '';
+  void vscode.window.showInformationMessage(`Fast Claude: ${describeClaudeCodeFastModels(after)}. ${CLAUDE_CODE_NEW_SESSIONS_HINT}${restart}`);
+}
+
+async function disableClaudeCode(host: CommandHost): Promise<void> {
+  const { settings } = await host.claudeCode.status();
+  if (!(await host.claudeCode.disable())) {
+    void vscode.window.showInformationMessage('Fast Claude: there are no fast models of Fast Claude in Claude Code.');
+    return;
+  }
+  void vscode.window.showInformationMessage(
+    `Fast Claude: removed the fast models, the proxy address and the sign-in entry from ${settings.file}. ` +
+      'Claude Code sessions that are already open keep using the proxy until this VS Code window closes.',
+  );
+}
+
 // --- Status view ------------------------------------------------------------------------------
 
 interface StatusItem extends vscode.QuickPickItem {
@@ -412,7 +491,7 @@ interface StatusItem extends vscode.QuickPickItem {
 
 async function showStatus(host: CommandHost): Promise<void> {
   const [state] = await Promise.all([readOnboardingState(host), host.refreshCost()]);
-  const { shim, keyEnv, hasStoredKey: storedKey } = state;
+  const { shim, keyEnv, hasStoredKey: storedKey, claudeCodeStatus } = state;
   const config = readProviderConfig(vscode.workspace.getConfiguration(CONFIG_SECTION));
   const envKey = !!process.env.ANTHROPIC_API_KEY || !!process.env.ANTHROPIC_AUTH_TOKEN;
   const exec = (id: string) => () => vscode.commands.executeCommand(id);
@@ -420,7 +499,7 @@ async function showStatus(host: CommandHost): Promise<void> {
 
   const items: StatusItem[] = [];
   if (hasOnboardingWork(planOnboarding(state))) {
-    items.push({ label: '$(rocket) Set Up...', description: 'API key, Claude agent and Claude Code in one step', action: exec(COMMANDS.setup) });
+    items.push({ label: '$(rocket) Set Up...', description: 'API key, Claude agent and Claude Code fast models in one step', action: exec(COMMANDS.setup) });
   }
   items.push(separator('Copilot Chat (Claude Opus 5.5 Fast)'));
   items.push({ label: '$(zap) Speed', description: describeSpeedState(host.provider.getSpeedState()) });
@@ -472,6 +551,24 @@ async function showStatus(host: CommandHost): Promise<void> {
     });
     items.push({ label: '$(tools) Repair Claude Agent Shim', action: exec(COMMANDS.claudeAgentRepair) });
     items.push({ label: '$(circle-slash) Disable Fast Mode for Claude Agent', action: exec(COMMANDS.claudeAgentDisable) });
+  }
+
+  items.push(separator('Claude Code (extension and command line)'));
+  const cc = claudeCodeStatus.settings;
+  items.push({ label: '$(list-unordered) Fast models', description: describeClaudeCodeFastModels(claudeCodeStatus) });
+  if (cc.state === 'on') {
+    const serves = claudeCodeStatus.proxy.kind === 'listening' || claudeCodeStatus.proxy.kind === 'elsewhere';
+    items.push({ label: '$(key) Sign-in', description: describeClaudeCodeSignIn(cc.signIn, keyEnv) });
+    const lastFast = describeProxyRequest(claudeCodeStatus.lastRequest);
+    if (lastFast) items.push({ label: '$(history) Last fast request (this window)', description: lastFast });
+    items.push({ label: '$(file) Settings file', description: cc.file });
+    if (!serves) items.push({ label: '$(tools) Restart the Claude Code Proxy', action: exec(COMMANDS.claudeCodeEnable) });
+    items.push({ label: '$(circle-slash) Remove Fast Models from Claude Code', action: exec(COMMANDS.claudeCodeDisable) });
+  } else if (cc.state === 'off') {
+    items.push({ label: '$(play) Add Fast Models to Claude Code...', action: exec(COMMANDS.claudeCodeEnable) });
+  } else if (cc.rows > 0) {
+    // The proxy address was replaced after the rows were added: the rows no longer work.
+    items.push({ label: '$(circle-slash) Remove Fast Models from Claude Code', action: exec(COMMANDS.claudeCodeDisable) });
   }
 
   items.push(separator('More'));

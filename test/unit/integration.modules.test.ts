@@ -176,13 +176,14 @@ describe('one-step setup plan', () => {
     hasStoredKey: false,
     keyEnv: { user: 'absent', inProcess: false, automatic: true },
     shim: { state: 'not-installed', sdkTarget: 'win32-x64' },
+    claudeCode: { state: 'on', file: 'C:\\Users\\me\\.claude\\settings.json' },
     ...over,
   });
 
   it('a fresh install asks for the key, shares it, enables the shim and needs a restart', () => {
     const s = state();
     const plan = planOnboarding(s);
-    assert.deepEqual(plan, { askForKey: true, shareKey: true, enableShim: true, needsRestart: true });
+    assert.deepEqual(plan, { askForKey: true, shareKey: true, enableShim: true, claudeCode: false, claudeCodeSignIn: false, needsRestart: true });
     const text = describeOnboardingPlan(plan, s);
     assert.match(text, /ANTHROPIC_API_KEY/);
     assert.match(text, /unencrypted/, 'the confirmation says where the key ends up');
@@ -191,7 +192,32 @@ describe('one-step setup plan', () => {
 
   it('a stored key with the shim waiting for a restart only shares the key', () => {
     const plan = planOnboarding(state({ hasStoredKey: true, shim: { state: 'pending-restart', sdkTarget: 'win32-x64' } }));
-    assert.deepEqual(plan, { askForKey: false, shareKey: true, enableShim: false, needsRestart: true });
+    assert.deepEqual(plan, { askForKey: false, shareKey: true, enableShim: false, claudeCode: false, claudeCodeSignIn: false, needsRestart: true });
+  });
+
+  it('adds the fast models to Claude Code only when its settings file can be changed safely', () => {
+    const file = 'C:\\Users\\me\\.claude\\settings.json';
+    const ready = { hasStoredKey: true, keyEnv: { user: 'owned', inProcess: true, automatic: true }, shim: { state: 'active', sdkTarget: 'win32-x64' } } as const;
+    const off = state({ ...ready, claudeCode: { state: 'off', file } });
+    const plan = planOnboarding(off);
+    assert.deepEqual([plan.claudeCode, plan.claudeCodeSignIn, plan.needsRestart, hasOnboardingWork(plan)], [true, true, false, true]);
+    const text = describeOnboardingPlan(plan, off);
+    assert.ok(text.includes(file), 'the confirmation names the file it edits');
+    assert.match(text, /ANTHROPIC_BASE_URL.*local proxy/);
+    assert.match(text, /apiKeyHelper.*not written to the file/);
+    assert.match(text, /only while a VS Code window with Fast Claude enabled is open/);
+    assert.match(text, /whatever Claude Code's own fast-mode setting/);
+
+    for (const blocked of ['blocked', 'unreadable', 'unsupported', 'on'] as const) {
+      const p = planOnboarding(state({ ...ready, claudeCode: { state: blocked, file } }));
+      assert.deepEqual([p.claudeCode, hasOnboardingWork(p)], [false, false], blocked);
+    }
+    // No key in the user environment and none on its way: the rows are added, the sign-in entry is not.
+    const noKey = state({ ...ready, keyEnv: { user: 'absent', inProcess: true, automatic: true }, claudeCode: { state: 'off', file } });
+    assert.deepEqual([planOnboarding(noKey).claudeCode, planOnboarding(noKey).claudeCodeSignIn], [true, false]);
+    assert.doesNotMatch(describeOnboardingPlan(planOnboarding(noKey), noKey), /apiKeyHelper/);
+    // A fresh install shares the key in the same run, so the sign-in entry comes with it.
+    assert.equal(planOnboarding(state({ claudeCode: { state: 'off', file } })).claudeCodeSignIn, true);
   });
 
   it('a key that is already in the environment is neither asked for nor replaced', () => {

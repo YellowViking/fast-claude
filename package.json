@@ -1,7 +1,7 @@
 {
   "name": "fast-opus",
   "displayName": "Fast Claude",
-  "description": "Claude Opus 5.5 fast mode (speed: \"fast\") for GitHub Copilot Chat and for VS Code's Claude agent (Claude Agent SDK).",
+  "description": "Claude Opus 5.5 fast mode (speed: \"fast\") for GitHub Copilot Chat, for VS Code's Claude agent (Claude Agent SDK) and for Claude Code.",
   "version": "0.1.0",
   "publisher": "local",
   "license": "MIT",
@@ -74,6 +74,16 @@
       {
         "command": "fastOpus.claudeAgent.repair",
         "title": "Repair Claude Agent Shim",
+        "category": "Fast Claude"
+      },
+      {
+        "command": "fastOpus.claudeCode.enable",
+        "title": "Add Fast Models to Claude Code",
+        "category": "Fast Claude"
+      },
+      {
+        "command": "fastOpus.claudeCode.disable",
+        "title": "Remove Fast Models from Claude Code",
         "category": "Fast Claude"
       },
       {

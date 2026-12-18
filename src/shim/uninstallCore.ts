@@ -1,4 +1,5 @@
 // Logic of the `vscode:uninstall` hook, kept as a function so it can be tested.
+import { ClaudeCodeSettings } from '../claudeCode/settings';
 import { API_KEY_ENV_VAR, ApiKeyEnv } from './apiKeyEnv';
 import { SDK_ROOT_ENV_VAR, createDefaultUserEnvVar, type UserEnvVar } from './envVar';
 import { samePath } from './fsUtil';
@@ -13,7 +14,9 @@ export interface UninstallDeps {
 
 /**
  * Unsets the user env var when it points at our shim root, removes ANTHROPIC_API_KEY when Fast
- * Claude set it, and turns fastMode off in the shim config. Shim files are kept: the still-running
+ * Claude set it, takes Fast Claude's entries out of Claude Code's settings file (without the
+ * extension nothing serves the proxy address, so Claude Code could not reach the API), and turns
+ * fastMode off in the shim config. Shim files are kept: the still-running
  * VS Code may point at them until it restarts.
  * Never throws; returns the lines it printed.
  */
@@ -52,6 +55,14 @@ export async function runUninstall(deps: UninstallDeps = {}): Promise<string[]> 
       else if (result === 'kept') print(`fast-opus: ${API_KEY_ENV_VAR} was not set by Fast Claude; left unchanged.`);
     } catch (err) {
       print(`fast-opus: could not update ${API_KEY_ENV_VAR}: ${(err as Error).message}`);
+    }
+
+    try {
+      const settings = new ClaudeCodeSettings({ home });
+      const applied = await settings.applied();
+      if (applied && (await settings.remove())) print(`fast-opus: removed the fast models, the proxy address and the sign-in entry from ${applied.file}.`);
+    } catch (err) {
+      print(`fast-opus: could not update Claude Code's settings file: ${(err as Error).message}`);
     }
 
     try {

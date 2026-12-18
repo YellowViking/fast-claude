@@ -2,16 +2,18 @@
 
 This document is for contributors. It explains how Fast Claude works, which facts about VS Code and Claude Code it relies on, and how the code and tests are organized. For installation and usage, see the [README](../README.md).
 
-Fast Claude is a VS Code extension (VS Code 1.150+) that makes **Claude Opus 5.5 fast mode** (`speed: "fast"`) available in two places:
+Fast Claude is a VS Code extension (VS Code 1.150+) that makes **Claude Opus 5.5 fast mode** (`speed: "fast"`) available in three places:
 
 | Surface | Mechanism |
 | --- | --- |
 | **GitHub Copilot Chat** (and any `vscode.lm` caller) | A Language Model Chat Provider (vendor `fast-opus`) that calls the Anthropic Messages API directly with `speed: "fast"`. |
 | **VS Code's built-in Claude agent** (the agent host, which runs `@anthropic-ai/claude-agent-sdk`) | An **SDK shim**. VS Code loads the Claude Agent SDK from `$VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs` when that environment variable is set. The shim re-exports the real SDK and adds the documented flag-settings opt-in `settings.fastMode = true` to the `query()`, `startup()` and `prewarm()` options. Claude Code then decides per model whether to send `speed`, and handles fast-mode 429 cooldown and fallback itself. |
 
-The two halves share nothing at runtime except the logger and the settings they read.
+| **Claude Code** (extension and command line, Windows) | Four **picker rows** in Claude Code's user settings file, plus a **local proxy** in the extension host that the same file points `ANTHROPIC_BASE_URL` at. The proxy sends a row's requests as the real model with `speed: "fast"` and forwards everything else unchanged. |
 
-## Why a provider and a shim, not a proxy
+The three parts share nothing at runtime except the logger and the settings they read.
+
+## Why a provider and a shim, and a proxy only for Claude Code
 
 Earlier proxy-based approaches put a local HTTP proxy between the client and the API (via `ANTHROPIC_BASE_URL`), or injected `speed` into every Claude Code request (via `CLAUDE_CODE_EXTRA_BODY`). Both have structural problems:
 
@@ -24,6 +26,13 @@ Fast Claude avoids all of this:
 
 - **Copilot.** The provider is an ordinary `vscode.lm` provider that owns its requests end to end. It sets `speed` only for its own fast model and implements its own fallback policy. It always passes the base URL explicitly, so an inherited `ANTHROPIC_BASE_URL` cannot capture its traffic.
 - **Claude agent.** The shim does not touch traffic at all. It only flips Claude Code's official fast-mode opt-in. Claude Code then applies its own per-model capability check, cooldown and fallback. Nothing runs in the request path, and Copilot-routed sessions are passed through unchanged.
+
+**Claude Code is the exception** (Part C). There is no shim point there: the Claude Code extension starts its own CLI, and that CLI's fast mode is refused when Anthropic reports fast mode as disabled for the organization in Claude Code. A picker row for a fast variant is possible, but Claude Code sends the row id as the model and no `speed`, so something has to translate it. That is a proxy, as in the Mac setup (`mac-proxy/`). It is opt-in, and it is built to limit the problems above:
+
+- `speed` is added only to requests that name one of Fast Claude's rows. Every other request is forwarded byte for byte.
+- The fallback is small and explicit: one standard-speed retry on a fast 429 or 529, then a cooldown.
+- The proxy does sit in the request path, and it does see every credential and prompt of Claude Code. It listens on `127.0.0.1` only, stores nothing, and forwards to `https://api.anthropic.com` only. When it is down, Claude Code cannot reach the API; the confirmation, the status view and the README say so.
+- `ANTHROPIC_BASE_URL` is written to Claude Code's settings file, not to the environment, so it reroutes Claude Code and nothing else. Fast Claude's own provider ignores it.
 
 ## Part A: Copilot language model provider (`src/provider/`)
 
@@ -198,7 +207,7 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 
 ### API key in the user environment (`apiKeyEnv.ts`)
 
-`ApiKeyEnv` puts the stored key into the user variable `ANTHROPIC_API_KEY` through the same `UserEnvVar`, so the Claude agent's native account check passes and the Claude Code extension, which reads `ANTHROPIC_API_KEY` from its environment, counts as signed in.
+`ApiKeyEnv` puts the stored key into the user variable `ANTHROPIC_API_KEY` through the same `UserEnvVar`, so the Claude agent's native account check passes. Claude Code reads the variable through the `apiKeyHelper` entry of Part C; the variable alone does not sign the Claude Code extension in.
 
 - **Ownership.** `share(key)` writes `<home>/api-key-env.json` with a random salt and an HMAC-SHA-256 of the key, never the key. The variable counts as Fast Claude's only while its value still matches that fingerprint, so a value the user set or edited is never replaced (`share` returns `foreign`) or removed (`unshare` returns `kept`).
 - `updateIfOwned(key)` follows a changed stored key; `unshare()` is used by Clear API Key and the uninstall hook.
@@ -240,17 +249,70 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 
 ### Uninstall hook (`uninstallCore.ts`, `src/uninstall.ts`)
 
-`vscode:uninstall` runs `node ./dist/uninstall.js` under plain Node, so it must not import `vscode`. If the user env var equals the shim root, the hook unsets it. It removes `ANTHROPIC_API_KEY` when Fast Claude set it. It sets `fastMode: false` in the shim config. The shim files are kept, because the still-running VS Code main process may point at them until it restarts. The hook never throws and prints what it did.
+`vscode:uninstall` runs `node ./dist/uninstall.js` under plain Node, so it must not import `vscode`. If the user env var equals the shim root, the hook unsets it. It removes `ANTHROPIC_API_KEY` when Fast Claude set it. It takes Fast Claude's entries out of Claude Code's settings file (`ClaudeCodeSettings.remove()`), because nothing serves the proxy address once the extension is gone. It sets `fastMode: false` in the shim config. The shim files are kept, because the still-running VS Code main process may point at them until it restarts. The hook never throws and prints what it did.
 
-## Part C: Extension integration
+## Part C: Claude Code fast rows (`src/claudeCode/`)
+
+Windows only: the sign-in entry is a `cmd.exe` command line, and macOS has `mac-proxy/`. Everything here is VS Code-free.
+
+### Verified Claude Code facts
+
+Verified with the Claude Code extension's CLI 2.1.352 and the agent host's CLI 2.1.304 against a mock upstream; `test:sdk` repeats the central ones.
+
+- **Picker rows.** `modelPicker.options[]` in a settings file takes `{ model, label, description, behavesAs }`. It is honored from managed, flag and user settings, not from project settings. Claude Code takes the capabilities (effort levels, output limit) from `behavesAs`.
+- **A row id is sent as it is.** The request carries `model: "<row id>"`, no `speed` and no fast-mode beta.
+- **Why the ids start with `fast-`.** VS Code's agent host reads the same file and rewrites an id of the form `claude-x-y-z-fast` back to `claude-x-y-z`. Ids that do not start with `claude-` pass through.
+- **Context window.** CLI 2.1.352 gives `fast-claude-<model>` ids its regular 400K window and `fast-1m-<model>` ids a 1M window, without sending a beta. A `[1m]` suffix would also give 1M, but makes Claude Code send the `context-1m-2025-08-07` beta, so it is not used. CLI 2.1.304 does not know Fable 5.2 and gives `fast-1m-fable-5-2` a 200K window.
+- **Base URL.** `env.ANTHROPIC_BASE_URL` in the user settings file redirects the Claude Code extension, the command line and native agent-host sessions. Copilot-routed agent-host sessions are not redirected: VS Code puts its own `ANTHROPIC_BASE_URL` into the flag settings, which win.
+- **Sign-in.** `ANTHROPIC_API_KEY` in the environment alone does not sign the Claude Code extension in (the key is not an approved one), and `env.ANTHROPIC_API_KEY` in the settings file does not either. `apiKeyHelper` does: Claude Code runs the command and sends its output as `x-api-key` and as `Authorization: Bearer`. In a Copilot-routed session the helper prints nothing (that session's environment has no key), Claude Code logs that and carries on with the Copilot token.
+- **Fast-mode gate.** The Claude Code extension's CLI asks the API whether the organization allows fast mode in Claude Code. When the answer is no, `fastMode: true` in settings does nothing and `/fast` is refused. The rows do not depend on that answer, because the proxy adds `speed` itself.
+
+### Rows (`rows.ts`)
+
+`FAST_ROWS` holds the four rows (`fast-claude-opus-5-5`, `fast-claude-fable-5-2`, `fast-1m-opus-5-5`, `fast-1m-fable-5-2`) with their labels, descriptions and `behavesAs`. `resolveFastModel(id)` returns the real model for a row id and `undefined` for anything else. It also accepts `<model>-fast` and `<model>-fast[1m]`, as the Mac proxy does.
+
+### Settings file (`settings.ts`)
+
+`ClaudeCodeSettings` edits `~/.claude/settings.json` (`settings.json` in `CLAUDE_CONFIG_DIR` when set).
+
+- **Ownership.** `<home>/claude-code.json` records what Fast Claude added: the file, the proxy address, whether it added `env.ANTHROPIC_BASE_URL`, the `apiKeyHelper` value, the row ids, and whether it created the file. It is written before the settings file, and rolled back when that write fails, so no entry can end up unclaimed.
+- **`apply({ proxyUrl, signIn })`** adds the rows, `env.ANTHROPIC_BASE_URL` and, with `signIn`, the `apiKeyHelper`. It keeps every other key. It throws `ClaudeCodeSettingsError` and writes nothing when the file sets `ANTHROPIC_BASE_URL` to another address, when the environment does (`blocked`), or when the file or one of the touched keys is not the expected JSON shape (`unreadable`). An `apiKeyHelper` or a row with the same id that Fast Claude did not add stays as it is.
+- **`remove()`** takes out only entries that still hold the recorded value, drops a default `model` that names a removed row, and deletes the file when Fast Claude created it and nothing else is in it. When the file cannot be read it throws and keeps the record.
+- **`status()`** reports `off`, `on` (the file points at the recorded proxy address), `blocked`, `unreadable` or `unsupported`, plus the number of rows and the sign-in (`helper`, `other`, `none`).
+- The `apiKeyHelper` is `cmd /c if defined ANTHROPIC_API_KEY echo %ANTHROPIC_API_KEY%`. The key is never written to the file. The `if defined` guard matters: a bare `echo %VAR%` prints the literal text when the variable is unset.
+- Writes are atomic, and messages show only the scheme and host of a foreign base URL.
+
+### Proxy (`proxy.ts`)
+
+`FastProxy` is an `http` server on `127.0.0.1`, a port of `mac-proxy/proxy.mjs`. It runs in the extension host, because Windows has no system Node to run a separate process with.
+
+- **Requests.** A POST body is buffered. When its `model` is a fast row, the body is rewritten: on a path ending in `/v1/messages` to the real model plus `speed: "fast"`, on any other path (token counting) to the real model without `speed`. Any other body, including one that is not JSON, is forwarded byte for byte. Other methods are streamed through.
+- **Headers** pass through in both directions, with `host` replaced and hop-by-hop headers dropped. The proxy adds no credential and no beta header.
+- **Fallback.** A 429 or 529 answer to a fast request is not passed on. The same request goes out once more without `speed`, and the rows stay at standard speed for `cooldownMs(retry-after)` (default 60 s, at most 15 min; shared with `provider/fastState.ts`). An error of the standard request is passed on as it is.
+- **Responses** are piped, so server-sent events arrive as they are produced. A client that disconnects ends the upstream request. An upstream that cannot be reached gives a 502 in the API's error shape.
+- **Who serves the port.** `GET /fast-claude/health` identifies a Fast Claude proxy. `start(port)` binds the port or, when it is taken, reports `elsewhere` (another window's Fast Claude answers the health check) or `port-busy` (another program). `start` and `stop` run one after the other, and `start` never rejects.
+- **Log.** One line per request: method, path without the query string, model, speed and status. Requests for a fast row at `info`, others at `trace`. Never bodies or headers.
+- The upstream is always `https://api.anthropic.com`. `fastOpus.baseUrl` belongs to the Copilot provider and is deliberately not used: Claude Code went to the public API before the proxy was put in between.
+
+### Controller (`fastModels.ts`)
+
+`ClaudeCodeFastModels` ties the two together: the proxy runs whenever the settings file points at it.
+
+- **`enable(signIn)`** starts the proxy first, on the recorded port or else the first free one of 8788 to 8797, and then writes the entries with the address it got. `elsewhere` counts as started. It is also the repair: run again, it restarts a proxy that is down and moves to another port when another program took the recorded one.
+- **`disable()`** removes the entries and leaves the proxy running until the window closes, because Claude Code sessions that are already open keep sending to it.
+- **`reconcile()`** starts the proxy when the settings file is `on` and nothing serves the port. The extension calls it at activation and every 10 s, which is how a second window takes the port over when the first one closes.
+- **`setSignIn(on)`** adds or removes the `apiKeyHelper` of an existing setup, when the key variable is set or removed later.
+
+## Part D: Extension integration
 
 - **`activate`** (`extension.ts`):
   1. Creates the `Fast Claude` LogOutputChannel and a redacting logger (`outputLog.ts`, `redact.ts`).
   2. Registers the provider.
   3. Creates the shim manager. In `ExtensionMode.Test` the manager gets a home under the extension's global storage and an in-memory env var store, so extension tests never touch the real user environment or `%LOCALAPPDATA%\fast-opus`.
-  4. Creates the status bar item and registers the commands.
-  5. Returns the exported API.
-- **Background upkeep** runs after activation. When the shim state is `active`, `pending-restart` or `error`, the extension calls `ensureUpToDate` with an AbortSignal tied to deactivation plus a 30-minute timeout. Afterwards it applies `fastOpus.claudeAgent.fastMode`, and does so again whenever the setting changes (but not after *Disable*: the setting must not switch a disabled shim back on).
+  4. Creates the Claude Code proxy and controller, and a 10 s timer for `reconcile()`. In `ExtensionMode.Test` the settings file is one under the same test home and the proxy would take a free port, so extension tests never touch `~/.claude` or port 8788.
+  5. Creates the status bar item and registers the commands.
+  6. Returns the exported API.
+- **Background upkeep** runs after activation. The Claude Code proxy is started first when the settings file points at it. When the shim state is `active`, `pending-restart` or `error`, the extension calls `ensureUpToDate` with an AbortSignal tied to deactivation plus a 30-minute timeout. Afterwards it applies `fastOpus.claudeAgent.fastMode`, and does so again whenever the setting changes (but not after *Disable*: the setting must not switch a disabled shim back on).
 - **Settings** (`contributes.configuration`, `config.ts`): all `application`-scoped, so a workspace cannot raise cost guards or redirect the API key. Values are validated (enums, integer ranges, base URL) before they reach the API. `capabilities.untrustedWorkspaces.supported: true` (no workspace input is used) and `capabilities.agentsWindow.supported: true` (VS Code 1.150 does not load an extension with `main` in the Agents window otherwise).
 - **Activation.** `contributes.languageModelChatProviders` generates the provider activation event. `onStartupFinished` is kept too, for the status bar and shim upkeep.
 - **Status bar** (`statusBar.ts`, `statusText.ts`): `$(zap) Fast Claude`, with a markdown tooltip of both halves. It has a warning background during a cooldown or `standard-only`, and while the shim is in `error`, `pending-restart` or `disabled-pending-restart`. Clicking it opens **Show Status**. Window focus re-reads the shim status at most every 30 s, since `shim.log` is written by the agent host in another process.
@@ -260,15 +322,15 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
   - Claude agent and Claude Code usage comes from Claude Code's session logs (`<config dir>/projects/**/*.jsonl`). Only `assistant` lines with `usage.speed: "fast"` count. A line's `entrypoint` starting with `sdk-` marks the Claude agent. The shared state keeps a byte offset per log, so only appended lines are read and a request is counted once across windows. A message is logged once per content block, so the last few message ids per log are remembered too.
   - A log without a stored offset (new, resumed or rewritten) only counts lines newer than the last scan, so history from before the counting started, or before a reset, is never added.
   - A scan runs at activation, on window focus, every 60 s while a window is focused, and when Show Status opens.
-- **Set Up** (`onboarding.ts`, `commands.ts`): `planOnboarding` turns the stored key, the `ApiKeyEnv` status and the shim state into the steps still missing: ask for the key, share it through `ANTHROPIC_API_KEY`, enable the shim. A key already in the environment is neither asked for nor replaced, and a shim in `error` or `foreign-override` is left to Repair. The command shows one confirmation that names every change, including that the variable is unencrypted and readable by every program of the user, runs the steps, and offers `workbench.action.quit` because only a full restart applies the environment. After activation a notification offers the command once per user (a `globalState` flag) when something is left to set up; not in `ExtensionMode.Test`.
-- **Commands** (`commands.ts`): Set Up, Set/Clear API key (secret storage; a key not starting with `sk-ant-` gets a warning but can still be saved; a shared `ANTHROPIC_API_KEY` follows), Show Status (a quick pick with actions), Enable/Disable/Repair for the Claude agent, Test Fast Mode, Benchmark, Reset Estimated Cost, Show Log. Repair runs only while the shim is installed (it offers Enable otherwise), and mentions a restart only when a fresh SDK copy was put in place.
+- **Set Up** (`onboarding.ts`, `commands.ts`): `planOnboarding` turns the stored key, the `ApiKeyEnv` status and the shim state into the steps still missing: ask for the key, share it through `ANTHROPIC_API_KEY`, enable the shim, add the fast models to Claude Code. A key already in the environment is neither asked for nor replaced, and a shim in `error` or `foreign-override` is left to Repair. The Claude Code step is planned only when its settings file is `off`, never when it is `blocked`, `unreadable` or `unsupported`, and it includes the sign-in entry only when `ANTHROPIC_API_KEY` is, or is about to be, in the user environment. A settings file that cannot be written does not undo the other steps; the result names the problem. The command shows one confirmation that names every change, including that the variable is unencrypted and readable by every program of the user, runs the steps, and offers `workbench.action.quit` because only a full restart applies the environment. After activation a notification offers the command once per user (a `globalState` flag) when something is left to set up; not in `ExtensionMode.Test`.
+- **Commands** (`commands.ts`): Set Up, Set/Clear API key (secret storage; a key not starting with `sk-ant-` gets a warning but can still be saved; a shared `ANTHROPIC_API_KEY` follows, and Claude Code's sign-in entry is removed with it), Show Status (a quick pick with actions), Enable/Disable/Repair for the Claude agent, Add/Remove Fast Models for Claude Code, Test Fast Mode, Benchmark, Reset Estimated Cost, Show Log. Repair runs only while the shim is installed (it offers Enable otherwise), and mentions a restart only when a fresh SDK copy was put in place.
 - **Exported API** (`api.ts`): `{ apiVersion: 1, vendor, modelIds, agentSdkFastOptions(): { settings: { fastMode: true } }, getStatus(): Promise<{ copilot: SpeedState; claudeAgent: ShimStatus }> }`.
 
 ## Module map
 
 | File | Purpose |
 | --- | --- |
-| `src/extension.ts` | Entry point: wires provider, shim manager, status bar, commands; background shim upkeep; test-mode isolation. |
+| `src/extension.ts` | Entry point: wires provider, shim manager, Claude Code proxy, status bar, commands; background upkeep; test-mode isolation. |
 | `src/commands.ts` | Command handlers and the Show Status quick pick. |
 | `src/config.ts` | Reads and validates `fastOpus.*` settings (VS Code-free). |
 | `src/onboarding.ts` | What Set Up still has to do and how it is worded (VS Code-free). |
@@ -309,17 +371,21 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 | `src/shim/fsUtil.ts` | Atomic writes, rename retries, hard-link-or-copy tree, hashing. |
 | `src/shim/paths.ts` | Default `<home>` per OS. |
 | `src/shim/uninstallCore.ts` | Uninstall hook logic. |
+| `src/claudeCode/rows.ts` | The four picker rows and the mapping from a row id to the real model. |
+| `src/claudeCode/settings.ts` | Fast Claude's entries in Claude Code's user settings file, with an ownership record. |
+| `src/claudeCode/proxy.ts` | The local proxy: row rewrite, `speed`, fallback, health check. |
+| `src/claudeCode/fastModels.ts` | Enable, disable, repair and upkeep of settings file plus proxy. |
 
 `esbuild.mjs` bundles `src/extension.ts` into `dist/extension.js` (with `vscode` external) and `src/uninstall.ts` into `dist/uninstall.js`. `tsc` compiles `src/` and `test/` to `out/` for the tests.
 
 ## Tests
 
-No test makes billed API calls, and no test reads or writes the real user environment variable, `~/.claude`, or Fast Claude's real data directory.
+No test makes billed API calls, and no test reads or writes the real user environment variable, `~/.claude`, or Fast Claude's real data directory. No test binds the proxy's real port.
 
 ```sh
 npm ci
 npm test             # unit tests (node:test), network only to 127.0.0.1
-npm run test:sdk     # shim + real Claude Agent SDK + real Claude Code CLI against a mock upstream
+npm run test:sdk     # shim and Claude Code fast rows with the real Claude Agent SDK and CLI against a mock upstream
 npm run test:vscode  # extension-host tests in an isolated VS Code instance
 npm run test:all     # all three
 ```
@@ -340,6 +406,8 @@ Compiled by `tsc` to `out/test/unit` and run with `node --test`.
 - `shimManager.test.ts` uses an injected env var and process env. It covers the state machine, the foreign-override refusal, store population (hard links from a fake VS Code cache, marker match and mismatch, download through an injected `fetch` serving a generated tgz, SHA-256 failure), GC, lock races, the install registry, and fastMode during long operations.
 - `shimSupport.test.ts` covers the Windows env var setter (injected `execFile`), manual instructions, the uninstall hook, the API key variable (ownership, foreign values, no key on disk), the SDK target and product helpers.
 - `integration.modules.test.ts` covers config validation, redaction, the exported API, status wording, the Set Up plan and host paths.
+- `claudeCode.proxy.test.ts` runs the proxy on a free port against a scripted upstream: the row rewrite and `speed`, byte-for-byte pass-through of everything else, token counting, header pass-through, the 429/529 retry and cooldown, streaming, client disconnect, the 502 for an unreachable upstream, and telling its own proxy from another program on a port.
+- `claudeCode.settings.test.ts` covers the settings file in a temp dir (create and remove, merge with existing keys and restore, a foreign base URL in the file or the environment, invalid JSON, a foreign `apiKeyHelper` or row, no key on disk, the uninstall hook) and the controller (port selection, repair, a second window taking over, status wording).
 
 ### Real SDK integration (`test/integration/`, `npm run test:sdk`)
 
@@ -356,6 +424,12 @@ Compiled by `tsc` to `out/test/unit` and run with `node --test`.
   - a Copilot-routed session gets no `speed`;
   - the dynamic shim loaded the copy registered for this installation;
   - `shim.log` recorded each call.
+
+`claudeCodeFastRows.test.ts` is the same kind of proof for Part C:
+
+- It writes Fast Claude's entries to a temp settings file through `ClaudeCodeFastModels`, with the proxy on a free port and `test/mock/cliUpstream.ts` as its upstream.
+- It runs VS Code's cached CLI, and the Claude Code extension's CLI when that extension is installed, in the same isolated environment with a dummy key. `ANTHROPIC_BASE_URL` is not in the environment: the address has to come from the settings file.
+- It asserts that the picker lists the four rows, that a message sent with each row selected reaches the upstream as the real model with `speed: "fast"`, that no row id reaches the upstream, and that the request carries the key from the `apiKeyHelper`.
 
 ### Extension-host tests (`test/vscode/`, `npm run test:vscode`)
 
@@ -380,7 +454,9 @@ Keep these when changing the code:
 
 - Never write VS Code's own SDK cache (`<userData>/agent-host/sdk-cache`). Only read it and hard-link from it.
 - Never replace a foreign `VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT`, and only unset it when it points at the Fast Claude shim root.
-- Never modify Claude Code's settings files or session logs.
+- Never modify Claude Code's session logs.
+- Change Claude Code's user settings file only through `ClaudeCodeSettings`, only after a confirmation that named the change (Set Up or Add Fast Models to Claude Code), and only entries the ownership record claims. Never replace an `ANTHROPIC_BASE_URL`, an `apiKeyHelper` or a picker row that Fast Claude did not add, and never write to a file that is not valid JSON.
+- The proxy changes only requests that name one of Fast Claude's rows, forwards only to `https://api.anthropic.com`, listens only on `127.0.0.1`, and never logs or stores request content or credentials.
 - Never log secrets, and never persist them in Fast Claude's own files. Redaction in `redact.ts` is a safety net, not a license. The one place the key goes besides secret storage is the user variable `ANTHROPIC_API_KEY`, only through Set Up and only after its confirmation said so.
 - Never replace or remove an `ANTHROPIC_API_KEY` that Fast Claude did not set.
-- Tests stay hermetic: temp dirs for every path, an injected env var setter, isolated `HOME`/`USERPROFILE`/`CLAUDE_CONFIG_DIR` for a real CLI, mock upstreams, dummy keys, no billed calls.
+- Tests stay hermetic: temp dirs for every path (including Claude Code's settings file), a free port for the proxy, an injected env var setter, isolated `HOME`/`USERPROFILE`/`CLAUDE_CONFIG_DIR` for a real CLI, mock upstreams, dummy keys, no billed calls.

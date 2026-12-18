@@ -1,5 +1,7 @@
 // Human-readable status of both halves, shared by the status bar tooltip and the status view.
 // VS Code-free so the wording can be unit-tested.
+import type { ClaudeCodeStatus } from './claudeCode/fastModels';
+import type { ProxyRequestInfo } from './claudeCode/proxy';
 import type { CostBucket, CostSource, CostSummary, SourceCost } from './costTracker';
 import { API_MODEL, type LastRequestInfo, type SpeedState } from './provider/types';
 import type { ApiKeyEnvStatus, ShimStatus } from './shim';
@@ -89,7 +91,7 @@ export function describeShimState(status: ShimStatus): string {
   }
 }
 
-/** Whether VS Code's Claude agent and the Claude Code extension have a key in their environment. */
+/** Whether VS Code's Claude agent and Claude Code's sign-in entry have a key in their environment. */
 export function describeKeyEnv(status: ApiKeyEnvStatus): string {
   const restart = status.inProcess ? '' : ' Quit VS Code completely and start it again to load it.';
   switch (status.user) {
@@ -102,6 +104,48 @@ export function describeKeyEnv(status: ApiKeyEnvStatus): string {
         ? 'Using a key or auth token from the environment VS Code was started with'
         : 'Not in the environment ("Fast Claude: Set Up" adds it)';
   }
+}
+
+/** The fast rows in Claude Code's model picker, and whether the proxy they need is running. */
+export function describeClaudeCodeFastModels(status: ClaudeCodeStatus): string {
+  const { settings, proxy } = status;
+  switch (settings.state) {
+    case 'unsupported':
+      return 'Not offered on this OS (macOS: see mac-proxy/)';
+    case 'unreadable':
+    case 'blocked':
+      return `Not added: ${settings.problem ?? 'the settings file cannot be changed'}`;
+    case 'off':
+      return 'Off ("Fast Claude: Add Fast Models to Claude Code" adds them)';
+    case 'on': {
+      const rows = `${settings.rows} fast model${settings.rows === 1 ? '' : 's'} in the picker`;
+      const at = settings.proxyUrl ?? 'the local proxy';
+      const serves = (proxy.kind === 'listening' || proxy.kind === 'elsewhere') && proxy.url === settings.proxyUrl;
+      if (serves) return `On: ${rows}, proxy at ${at}${proxy.kind === 'elsewhere' ? ' (served by another VS Code window)' : ''}`;
+      const again = 'Run "Fast Claude: Add Fast Models to Claude Code" again';
+      if (proxy.kind === 'port-busy') return `Not working: another program uses ${at}, so Claude Code cannot reach the API. ${again} to move to a free port.`;
+      if (proxy.kind === 'error') return `Not working: the proxy at ${at} could not start (${proxy.message}), so Claude Code cannot reach the API. ${again}.`;
+      return `On: ${rows}; the proxy at ${at} is starting`;
+    }
+  }
+}
+
+/** How Claude Code gets its credential, as far as the settings file says. */
+export function describeClaudeCodeSignIn(signIn: ClaudeCodeStatus['settings']['signIn'], keyEnv: ApiKeyEnvStatus): string {
+  switch (signIn) {
+    case 'helper':
+      return keyEnv.user === 'absent'
+        ? 'The sign-in entry is in place, but ANTHROPIC_API_KEY is not in your user environment ("Fast Claude: Set Up" adds it)'
+        : `Signs in with ANTHROPIC_API_KEY from the environment.${keyEnv.inProcess ? '' : ' Quit VS Code completely and start it again to load the key.'}`;
+    case 'other':
+      return 'Uses the apiKeyHelper that was already in the settings file (left alone)';
+    case 'none':
+      return 'No sign-in entry from Fast Claude; Claude Code uses its own sign-in';
+  }
+}
+
+export function describeProxyRequest(info: ProxyRequestInfo | undefined): string | undefined {
+  return info ? `${clock(info.at)}: ${info.model}, speed ${info.speed}, HTTP ${info.status}` : undefined;
 }
 
 export function describeShimActivity(status: ShimStatus): string | undefined {
