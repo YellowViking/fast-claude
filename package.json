@@ -42,6 +42,11 @@
     ],
     "commands": [
       {
+        "command": "fastOpus.setup",
+        "title": "Set Up (API Key, Claude Agent and Claude Code)",
+        "category": "Fast Claude"
+      },
+      {
         "command": "fastOpus.setApiKey",
         "title": "Set Anthropic API Key",
         "category": "Fast Claude"

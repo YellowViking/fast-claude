@@ -2,7 +2,7 @@
 // VS Code-free so the wording can be unit-tested.
 import type { CostBucket, CostSource, CostSummary, SourceCost } from './costTracker';
 import { API_MODEL, type LastRequestInfo, type SpeedState } from './provider/types';
-import type { ShimStatus } from './shim';
+import type { ApiKeyEnvStatus, ShimStatus } from './shim';
 
 function clock(ms: number): string {
   return new Date(ms).toLocaleTimeString();
@@ -86,6 +86,21 @@ export function describeShimState(status: ShimStatus): string {
       return 'Not used: VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT points at another SDK (left alone)';
     case 'error':
       return 'Needs attention (see problems)';
+  }
+}
+
+/** Whether VS Code's Claude agent and the Claude Code extension have a key in their environment. */
+export function describeKeyEnv(status: ApiKeyEnvStatus): string {
+  const restart = status.inProcess ? '' : ' Quit VS Code completely and start it again to load it.';
+  switch (status.user) {
+    case 'owned':
+      return `ANTHROPIC_API_KEY set by Fast Claude in your user environment.${restart}`;
+    case 'foreign':
+      return `ANTHROPIC_API_KEY is set in your user environment (not by Fast Claude).${restart}`;
+    case 'absent':
+      return status.inProcess
+        ? 'Using a key or auth token from the environment VS Code was started with'
+        : 'Not in the environment ("Fast Claude: Set Up" adds it)';
   }
 }
 

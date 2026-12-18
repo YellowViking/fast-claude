@@ -4,6 +4,7 @@ import { promises as fsp } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'node:test';
+import { API_KEY_ENV_VAR, ApiKeyEnv } from '../../src/shim/apiKeyEnv';
 import { createManualUserEnvVar, createWindowsUserEnvVar, ManualEnvVarSetupError, SDK_ROOT_ENV_VAR, type ExecFileFn, type UserEnvVar } from '../../src/shim/envVar';
 import { samePath } from '../../src/shim/fsUtil';
 import { defaultFastOpusHome } from '../../src/shim/paths';
@@ -124,6 +125,90 @@ describe('uninstall hook logic', () => {
       await fsp.rm(home, { recursive: true, force: true });
     }
   });
+});
+
+describe('API key in the user environment', () => {
+  const KEY = 'sk-ant-test-first';
+  const memEnv = (initial?: string, automatic = true): UserEnvVar & { values: Map<string, string> } => {
+    const values = new Map<string, string>(initial ? [[API_KEY_ENV_VAR, initial]] : []);
+    return { values, automatic, get: async (n) => values.get(n), set: async (n, v) => void values.set(n, v), unset: async (n) => void values.delete(n) };
+  };
+  const withHome = async (fn: (home: string) => Promise<void>): Promise<void> => {
+    const home = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-key-'));
+    try {
+      await fn(home);
+    } finally {
+      await fsp.rm(home, { recursive: true, force: true });
+    }
+  };
+
+  it('share sets the variable without writing the key to disk, and unshare removes it', () =>
+    withHome(async (home) => {
+      const env = memEnv();
+      const keyEnv = new ApiKeyEnv(home, env, {});
+      assert.deepEqual(await keyEnv.status(), { user: 'absent', inProcess: false, automatic: true });
+      assert.equal(await keyEnv.share(KEY), 'set');
+      assert.equal(env.values.get(API_KEY_ENV_VAR), KEY);
+      for (const file of await fsp.readdir(home)) assert.ok(!(await fsp.readFile(path.join(home, file), 'utf8')).includes(KEY), `${file} must not hold the key`);
+      assert.equal((await keyEnv.status()).user, 'owned');
+      assert.equal(await keyEnv.share(KEY), 'unchanged');
+      assert.equal(await keyEnv.unshare(), 'removed');
+      assert.equal(env.values.has(API_KEY_ENV_VAR), false);
+      assert.equal(await keyEnv.unshare(), 'absent');
+    }));
+
+  it("never replaces or removes a value it did not set, including one changed after sharing", () =>
+    withHome(async (home) => {
+      const env = memEnv('sk-ant-users-own');
+      const keyEnv = new ApiKeyEnv(home, env, {});
+      assert.equal((await keyEnv.status()).user, 'foreign');
+      assert.equal(await keyEnv.share(KEY), 'foreign');
+      assert.equal(await keyEnv.updateIfOwned(KEY), false);
+      assert.equal(await keyEnv.unshare(), 'kept');
+      assert.equal(env.values.get(API_KEY_ENV_VAR), 'sk-ant-users-own');
+
+      env.values.clear();
+      assert.equal(await keyEnv.share(KEY), 'set');
+      env.values.set(API_KEY_ENV_VAR, 'sk-ant-edited-by-user');
+      assert.equal((await keyEnv.status()).user, 'foreign');
+      assert.equal(await keyEnv.unshare(), 'kept');
+      assert.equal(env.values.get(API_KEY_ENV_VAR), 'sk-ant-edited-by-user');
+    }));
+
+  it('a new stored key replaces only a variable Fast Claude set', () =>
+    withHome(async (home) => {
+      const env = memEnv();
+      const keyEnv = new ApiKeyEnv(home, env, {});
+      assert.equal(await keyEnv.updateIfOwned(KEY), false, 'nothing shared yet');
+      assert.equal(env.values.has(API_KEY_ENV_VAR), false);
+      await keyEnv.share(KEY);
+      assert.equal(await keyEnv.updateIfOwned('sk-ant-test-second'), true);
+      assert.equal(env.values.get(API_KEY_ENV_VAR), 'sk-ant-test-second');
+      assert.equal(await keyEnv.unshare(), 'removed', 'the replacement is still owned');
+    }));
+
+  it('reports a process credential and writes nothing where the environment is manual', () =>
+    withHome(async (home) => {
+      const env = memEnv(undefined, false);
+      const keyEnv = new ApiKeyEnv(home, env, { ANTHROPIC_AUTH_TOKEN: 'token' });
+      assert.deepEqual(await keyEnv.status(), { user: 'absent', inProcess: true, automatic: false });
+      assert.equal(await keyEnv.share(KEY), 'manual');
+      assert.equal(env.values.size, 0);
+    }));
+
+  it('the uninstall hook removes a shared key and leaves a foreign one', () =>
+    withHome(async (home) => {
+      const env = memEnv();
+      await new ApiKeyEnv(home, env, {}).share(KEY);
+      const lines = await runUninstall({ home, envVar: env, print: () => undefined });
+      assert.equal(env.values.has(API_KEY_ENV_VAR), false);
+      assert.ok(lines.some((l) => l.includes(API_KEY_ENV_VAR) && l.includes('removed')));
+      assert.ok(lines.every((l) => !l.includes(KEY)));
+
+      const foreign = memEnv('sk-ant-users-own');
+      await runUninstall({ home, envVar: foreign, print: () => undefined });
+      assert.equal(foreign.values.get(API_KEY_ENV_VAR), 'sk-ant-users-own');
+    }));
 });
 
 describe('SDK target (mirrors agentHostMain.js Yue)', () => {

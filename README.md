@@ -44,7 +44,24 @@ npm run package
 code --install-extension fast-opus-0.1.0.vsix   # the file npm run package wrote
 ```
 
-Then reload VS Code and continue with [Copilot Chat](#copilot-chat) and, optionally, [VS Code's Claude agent](#vs-codes-claude-agent).
+Then reload VS Code and run **Fast Claude: Set Up** (see [Set up in one step](#set-up-in-one-step)), or do the parts yourself under [Copilot Chat](#copilot-chat) and [VS Code's Claude agent](#vs-codes-claude-agent).
+
+## Set up in one step
+
+**Fast Claude: Set Up** does the whole setup after one confirmation. The first time Fast Claude starts with something left to set up, a notification offers it; it is also the first row of **Show Status**. It skips whatever is already done, and the confirmation lists exactly what it will change:
+
+1. **API key.** Asks for your Anthropic API key and stores it in VS Code's secret storage, for the Fast Claude models in Copilot Chat.
+2. **Key for the Claude agent and Claude Code.** Sets the **user** environment variable `ANTHROPIC_API_KEY` to that key. VS Code's built-in Claude agent lists its Claude models only when it finds an Anthropic credential of its own, and the Claude Code extension counts as signed in with an API key when the variable is present. Neither can read VS Code's secret storage.
+3. **Fast mode for the Claude agent.** The same as [Enable Fast Mode for Claude Agent](#turn-it-on).
+4. Offers to quit VS Code. Start it again from the Start menu or taskbar: the agent host and other extensions read the environment only when VS Code starts.
+
+What step 2 means for the key:
+
+- The variable is stored unencrypted in your user profile (`HKCU\Environment`). Every program you run can read it and bill requests to the key. Skip **Set Up** and use the separate commands if you do not want that.
+- Claude Code uses the key instead of a claude.ai sign-in while the variable is set, in the Claude Code extension and CLI too.
+- A value that is already there is never replaced: Fast Claude leaves an `ANTHROPIC_API_KEY` it did not set alone, and reports it.
+- **Set Anthropic API Key** updates the variable when Fast Claude set it. **Clear Anthropic API Key** and uninstalling remove it, but only while it still holds the key Fast Claude put there.
+- On macOS and Linux Fast Claude does not write the environment. **Set Up** stores the key and prepares the shim; set `ANTHROPIC_API_KEY` yourself.
 
 ## Copilot Chat
 
@@ -117,6 +134,7 @@ Fast mode engages with only the `fastMode` opt-in. That holds even though the ag
 - **macOS and Linux.** No environment variable is set automatically. Enable prepares the shim and shows the exact `launchctl setenv` (macOS) or `~/.config/environment.d/fast-opus.conf` (Linux) step to do yourself. After a restart, a VS Code that has the variable counts as *Active*, also when Fast Claude cannot see where you set it (for example a shell profile). Disable then shows the matching removal step.
 - **The shim replaces VS Code's own SDK download and integrity check.** Fast Claude checks the same SHA-256, but it now owns the job of keeping the SDK current.
 - **The Claude Code extension does not need this.** It has its own `/fast` command. The shim only affects VS Code's built-in Claude agent.
+- **The Claude agent needs its own credential.** Without one it offers no Claude models of your own account, with or without the shim. **Fast Claude: Set Up** provides the key through `ANTHROPIC_API_KEY`.
 
 ## Estimated cost
 
@@ -140,7 +158,8 @@ All commands are in the *Fast Claude* category.
 
 | Command | What it does |
 | --- | --- |
-| Set Anthropic API Key / Clear Anthropic API Key | Store or remove the key in secret storage. A new key also ends any standard-speed fallback. |
+| Set Up (API Key, Claude Agent and Claude Code) | Asks once, then stores the key, shares it through `ANTHROPIC_API_KEY`, enables fast mode for the Claude agent and offers to quit VS Code (see [Set up in one step](#set-up-in-one-step)). |
+| Set Anthropic API Key / Clear Anthropic API Key | Store or remove the key in secret storage. A new key also ends any standard-speed fallback. An `ANTHROPIC_API_KEY` that Fast Claude set is updated or removed with it. |
 | Show Status | Both halves at a glance, with actions. |
 | Test Fast Mode (Sends One Billed Request) | Asks for confirmation, then reports the served speed and tokens/s. |
 | Benchmark Fast vs Standard (Sends Two Billed Requests) | Asks for confirmation, then compares output tokens/s at both speeds. |
@@ -180,7 +199,7 @@ const { copilot, claudeAgent } = await api.getStatus();
 ## Uninstall
 
 1. Run **Fast Claude: Disable Fast Mode for Claude Agent** (if you enabled it), then uninstall the extension.
-2. Quit VS Code completely and start it again. VS Code runs the uninstall hook at that point. The hook removes the environment variable if it still points at the shim and turns the shim's fast mode off.
+2. Quit VS Code completely and start it again. VS Code runs the uninstall hook at that point. The hook removes the environment variable if it still points at the shim, removes `ANTHROPIC_API_KEY` if Fast Claude set it, and turns the shim's fast mode off.
 3. Then delete `%LOCALAPPDATA%\fast-opus` (on macOS and Linux: `~/.local/share/fast-opus`). The files are kept until then because a running VS Code may still load them.
 
 ## Development
@@ -204,7 +223,7 @@ npm run package      # builds fast-opus-<version>.vsix
 
 ## Privacy
 
-Your API key is stored only in VS Code's secret storage. It is sent only to the configured API base URL and never written to logs. Log lines and error messages are redacted as a safety net (API keys, `Authorization` and `x-api-key` values including Basic credentials, key/token parameters and URL credentials). For the estimated cost, Fast Claude reads token counts, model names and timestamps from Claude Code's session logs; it never changes those logs and stores only totals. Fast Claude collects no telemetry.
+Your API key is stored in VS Code's secret storage. **Set Up** also puts it into the user environment variable `ANTHROPIC_API_KEY`, after telling you so (see [Set up in one step](#set-up-in-one-step)); to recognize that value later, Fast Claude keeps a salted fingerprint of it, not the key, in `%LOCALAPPDATA%\fast-opus\api-key-env.json`. Fast Claude itself sends the key only to the configured API base URL and never writes it to logs. Log lines and error messages are redacted as a safety net (API keys, `Authorization` and `x-api-key` values including Basic credentials, key/token parameters and URL credentials). For the estimated cost, Fast Claude reads token counts, model names and timestamps from Claude Code's session logs; it never changes those logs and stores only totals. Fast Claude collects no telemetry.
 
 ## License
 

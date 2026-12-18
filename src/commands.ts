@@ -5,11 +5,13 @@ import type { CostTracker } from './costTracker';
 import { describeError, type Logger } from './log';
 import type { BenchmarkResult, ProviderHandle } from './provider';
 import { DEFAULT_BASE_URL } from './provider/types';
+import { describeOnboardingPlan, describeShareResult, hasOnboardingWork, planOnboarding, type OnboardingState } from './onboarding';
 import { redactSecrets } from './redact';
-import { SDK_ROOT_ENV_VAR, type ClaudeAgentShimManager, type ShimStatus } from './shim';
+import { API_KEY_ENV_VAR, SDK_ROOT_ENV_VAR, type ApiKeyEnv, type ClaudeAgentShimManager, type ShimStatus } from './shim';
 import {
   COST_SOURCE_LABELS,
   describeCostBucket,
+  describeKeyEnv,
   describeLastRequest,
   describeShimActivity,
   describeShimState,
@@ -18,6 +20,7 @@ import {
 } from './statusText';
 
 export const COMMANDS = {
+  setup: 'fastOpus.setup',
   setApiKey: 'fastOpus.setApiKey',
   clearApiKey: 'fastOpus.clearApiKey',
   showStatus: 'fastOpus.showStatus',
@@ -42,6 +45,7 @@ export interface CommandHost {
   readonly provider: ProviderHandle;
   readonly cost: CostTracker;
   readonly shim: ClaudeAgentShimManager;
+  readonly keyEnv: ApiKeyEnv;
   /** Re-reads the shim status and updates the status bar. */
   refreshShimStatus(): Promise<ShimStatus>;
   /** Brings the estimated cost up to date, including usage from Claude Code's session logs. Never rejects. */
@@ -59,6 +63,7 @@ export function registerCommands(host: CommandHost): vscode.Disposable[] {
       }
     });
   return [
+    run(COMMANDS.setup, () => setup(host)),
     run(COMMANDS.setApiKey, () => setApiKey(host)),
     run(COMMANDS.clearApiKey, () => clearApiKey(host)),
     run(COMMANDS.showStatus, () => showStatus(host)),
@@ -76,10 +81,11 @@ const claudeAgentFastModeSetting = (): boolean => readClaudeAgentFastMode(vscode
 
 // --- Copilot provider -------------------------------------------------------------------------
 
-async function setApiKey(host: CommandHost): Promise<void> {
+/** Asks for a key and stores it in secret storage. Returns the key, or undefined when cancelled. */
+async function promptForApiKey(host: CommandHost): Promise<string | undefined> {
   const value = await vscode.window.showInputBox({
     title: 'Fast Claude: Anthropic API Key',
-    prompt: 'Stored in VS Code secret storage and used only for the Fast Claude models in Copilot Chat.',
+    prompt: 'Stored in VS Code secret storage for the Fast Claude models in Copilot Chat.',
     placeHolder: 'sk-ant-...',
     password: true,
     ignoreFocusOut: true,
@@ -93,10 +99,23 @@ async function setApiKey(host: CommandHost): Promise<void> {
       return undefined;
     },
   });
-  if (value === undefined || value.trim() === '' || /\s/.test(value.trim())) return;
-  await host.context.secrets.store(API_KEY_SECRET, value.trim());
+  const key = value?.trim();
+  if (!key || /\s/.test(key)) return undefined;
+  await host.context.secrets.store(API_KEY_SECRET, key);
   host.provider.refresh('credentials');
   host.log.info('Anthropic API key stored in secret storage.');
+  return key;
+}
+
+async function setApiKey(host: CommandHost): Promise<void> {
+  const key = await promptForApiKey(host);
+  if (!key) return;
+  // A key Fast Claude shared with the Claude agent and Claude Code follows the stored one.
+  if (await host.keyEnv.updateIfOwned(key)) {
+    host.log.info(`Updated the user environment variable ${API_KEY_ENV_VAR}.`);
+    void vscode.window.showInformationMessage(`Fast Claude: API key saved. ${API_KEY_ENV_VAR} in your user environment was updated too. ${RESTART_HINT}`);
+    return;
+  }
   void vscode.window.showInformationMessage('Fast Claude: API key saved.');
 }
 
@@ -104,9 +123,64 @@ async function clearApiKey(host: CommandHost): Promise<void> {
   await host.context.secrets.delete(API_KEY_SECRET);
   host.provider.refresh('credentials');
   host.log.info('Stored Anthropic API key removed.');
+  const result = await host.keyEnv.unshare();
+  if (result === 'removed') {
+    host.log.info(`Removed the user environment variable ${API_KEY_ENV_VAR}.`);
+    void vscode.window.showInformationMessage(
+      `Fast Claude: stored API key removed, and ${API_KEY_ENV_VAR} removed from your user environment. ` +
+        'VS Code keeps the key in memory until you quit it completely and start it again.',
+    );
+    return;
+  }
   void vscode.window.showInformationMessage(
     'Fast Claude: stored API key removed. Requests now use ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN or an `ant` profile from the environment, if present.',
   );
+}
+
+// --- One-step setup ---------------------------------------------------------------------------
+
+async function readOnboardingState(host: CommandHost): Promise<OnboardingState & { shim: ShimStatus; key: string | undefined }> {
+  const [shim, keyEnv, key] = await Promise.all([host.refreshShimStatus(), host.keyEnv.status(), host.context.secrets.get(API_KEY_SECRET)]);
+  return { hasStoredKey: key !== undefined, keyEnv, shim, key };
+}
+
+/** The agent host and other extensions read their environment once, so only quitting VS Code applies it. */
+async function offerQuit(message: string, detail: string): Promise<void> {
+  const choice = await vscode.window.showInformationMessage(message, { modal: true, detail: `${detail}\n\n${RESTART_HINT}`.trim() }, 'Quit VS Code');
+  if (choice === 'Quit VS Code') await vscode.commands.executeCommand('workbench.action.quit');
+}
+
+/**
+ * Stores the API key, shares it with VS Code's Claude agent and the Claude Code extension through
+ * the user environment, and turns on fast mode for the Claude agent, after one confirmation.
+ */
+async function setup(host: CommandHost): Promise<void> {
+  const state = await readOnboardingState(host);
+  const plan = planOnboarding(state);
+  if (!hasOnboardingWork(plan)) {
+    if (plan.needsRestart) await offerQuit('Fast Claude is set up, but VS Code has not loaded it yet.', state.shim.problems.join('\n\n'));
+    else if (state.shim.state === 'active' || state.shim.sdkTarget === undefined) void vscode.window.showInformationMessage('Fast Claude is already set up.');
+    else await showProblems('Fast Claude has a key, but fast mode for the Claude agent needs attention:', state.shim);
+    return;
+  }
+  const confirm = await vscode.window.showInformationMessage('Set up Fast Claude?', { modal: true, detail: describeOnboardingPlan(plan, state) }, 'Set Up');
+  if (confirm !== 'Set Up') return;
+
+  const key = plan.askForKey ? await promptForApiKey(host) : state.key;
+  if (plan.askForKey && !key) return;
+
+  const notes: string[] = [];
+  if (plan.shareKey && key) {
+    const result = await host.keyEnv.share(key);
+    // No "name: value" shape here: the log redacts whatever follows a key name and a colon.
+    host.log.info(`Setup: user environment variable ${API_KEY_ENV_VAR} ${result}`);
+    if (result !== 'set') notes.push(describeShareResult(result));
+  }
+  // Also reports a shim that Set Up leaves alone (damaged, or a developer override).
+  const shim = plan.enableShim ? await setUpShim(host) : await host.refreshShimStatus();
+  notes.push(...shim.problems);
+  if (plan.needsRestart) await offerQuit('Fast Claude is set up.', notes.join('\n\n'));
+  else void vscode.window.showInformationMessage(['Fast Claude is set up.', ...notes].join(' '));
 }
 
 /**
@@ -246,6 +320,16 @@ function enableDetail(): string {
   );
 }
 
+/** Sets up the shim and the environment variable; the caller has already asked for confirmation. */
+async function setUpShim(host: CommandHost): Promise<ShimStatus> {
+  await withShimProgress('Fast Claude: setting up the Claude agent shim', (progress, signal) =>
+    host.shim.enable(progress, signal, { fastMode: claudeAgentFastModeSetting() }),
+  );
+  const status = await host.refreshShimStatus();
+  host.log.info(`Claude agent shim enabled: state=${status.state}`);
+  return status;
+}
+
 async function enableClaudeAgent(host: CommandHost): Promise<void> {
   const current = await host.refreshShimStatus();
   if (current.state === 'foreign-override') {
@@ -255,11 +339,7 @@ async function enableClaudeAgent(host: CommandHost): Promise<void> {
   const confirm = await vscode.window.showInformationMessage('Enable fast mode for VS Code\'s Claude agent?', { modal: true, detail: enableDetail() }, 'Enable');
   if (confirm !== 'Enable') return;
 
-  await withShimProgress('Fast Claude: setting up the Claude agent shim', (progress, signal) =>
-    host.shim.enable(progress, signal, { fastMode: claudeAgentFastModeSetting() }),
-  );
-  const status = await host.refreshShimStatus();
-  host.log.info(`Claude agent shim enabled: state=${status.state}`);
+  const status = await setUpShim(host);
 
   if (!status.platformSupported) {
     await showProblems('The shim is ready. One manual step is left:', status);
@@ -331,14 +411,18 @@ interface StatusItem extends vscode.QuickPickItem {
 }
 
 async function showStatus(host: CommandHost): Promise<void> {
-  const [shim] = await Promise.all([host.refreshShimStatus(), host.refreshCost()]);
+  const [state] = await Promise.all([readOnboardingState(host), host.refreshCost()]);
+  const { shim, keyEnv, hasStoredKey: storedKey } = state;
   const config = readProviderConfig(vscode.workspace.getConfiguration(CONFIG_SECTION));
-  const storedKey = (await host.context.secrets.get(API_KEY_SECRET)) !== undefined;
   const envKey = !!process.env.ANTHROPIC_API_KEY || !!process.env.ANTHROPIC_AUTH_TOKEN;
   const exec = (id: string) => () => vscode.commands.executeCommand(id);
   const separator = (label: string): StatusItem => ({ label, kind: vscode.QuickPickItemKind.Separator });
 
-  const items: StatusItem[] = [separator('Copilot Chat (Claude Opus 5.5 Fast)')];
+  const items: StatusItem[] = [];
+  if (hasOnboardingWork(planOnboarding(state))) {
+    items.push({ label: '$(rocket) Set Up...', description: 'API key, Claude agent and Claude Code in one step', action: exec(COMMANDS.setup) });
+  }
+  items.push(separator('Copilot Chat (Claude Opus 5.5 Fast)'));
   items.push({ label: '$(zap) Speed', description: describeSpeedState(host.provider.getSpeedState()) });
   const last = describeLastRequest(host.provider.getLastRequestInfo());
   if (last) items.push({ label: '$(history) Last request', description: last });
@@ -367,6 +451,7 @@ async function showStatus(host: CommandHost): Promise<void> {
 
   items.push(separator('Claude agent (VS Code agent host)'));
   items.push({ label: '$(hubot) State', description: describeShimState(shim) });
+  items.push({ label: '$(key) Key for the Claude agent and Claude Code', description: describeKeyEnv(keyEnv) });
   const activity = describeShimActivity(shim);
   if (activity) items.push({ label: '$(pulse) Activity', description: activity.replace(/\n/g, ' ') });
   if (shim.shimSdkVersion || shim.expectedSdkVersion) {

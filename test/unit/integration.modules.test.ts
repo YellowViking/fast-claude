@@ -7,6 +7,7 @@ import { createFastOpusApi } from '../../src/api';
 import { PROVIDER_SETTING_KEYS, baseUrlProblem, normalizeBaseUrl, readClaudeAgentFastMode, readProviderConfig, type ConfigReader } from '../../src/config';
 import { CostTracker, dayKey, parseCostState, type CostStore } from '../../src/costTracker';
 import { userDataPathFromGlobalStorage } from '../../src/hostPaths';
+import { describeOnboardingPlan, hasOnboardingWork, planOnboarding, type OnboardingState } from '../../src/onboarding';
 import { estimateCostUsd } from '../../src/provider/pricing';
 import { DEFAULT_PROVIDER_CONFIG } from '../../src/provider/types';
 import { redactSecrets } from '../../src/redact';
@@ -15,6 +16,7 @@ import {
   buildCostTooltipMarkdown,
   buildTooltipMarkdown,
   describeCostBucket,
+  describeKeyEnv,
   describeLastRequest,
   describeShimActivity,
   describeShimState,
@@ -166,6 +168,54 @@ describe('status wording', () => {
     assert.match(md, /\*\*Copilot Chat:\*\* Fast mode/);
     assert.match(md, /Run \\\*Repair\\\*/);
     assert.doesNotMatch(md, /Estimated cost/);
+  });
+});
+
+describe('one-step setup plan', () => {
+  const state = (over: Partial<OnboardingState> = {}): OnboardingState => ({
+    hasStoredKey: false,
+    keyEnv: { user: 'absent', inProcess: false, automatic: true },
+    shim: { state: 'not-installed', sdkTarget: 'win32-x64' },
+    ...over,
+  });
+
+  it('a fresh install asks for the key, shares it, enables the shim and needs a restart', () => {
+    const s = state();
+    const plan = planOnboarding(s);
+    assert.deepEqual(plan, { askForKey: true, shareKey: true, enableShim: true, needsRestart: true });
+    const text = describeOnboardingPlan(plan, s);
+    assert.match(text, /ANTHROPIC_API_KEY/);
+    assert.match(text, /unencrypted/, 'the confirmation says where the key ends up');
+    assert.match(text, /VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT/);
+  });
+
+  it('a stored key with the shim waiting for a restart only shares the key', () => {
+    const plan = planOnboarding(state({ hasStoredKey: true, shim: { state: 'pending-restart', sdkTarget: 'win32-x64' } }));
+    assert.deepEqual(plan, { askForKey: false, shareKey: true, enableShim: false, needsRestart: true });
+  });
+
+  it('a key that is already in the environment is neither asked for nor replaced', () => {
+    const userSet = planOnboarding(state({ keyEnv: { user: 'foreign', inProcess: false, automatic: true } }));
+    assert.deepEqual([userSet.askForKey, userSet.shareKey, userSet.needsRestart], [false, false, true]);
+    const loaded = planOnboarding(state({ keyEnv: { user: 'absent', inProcess: true, automatic: true }, shim: { state: 'active', sdkTarget: 'win32-x64' } }));
+    assert.equal(hasOnboardingWork(loaded), false);
+    assert.equal(loaded.needsRestart, false);
+  });
+
+  it('leaves a broken or foreign shim alone and does not share the key where the environment is manual', () => {
+    for (const shimState of ['error', 'foreign-override'] as const) {
+      assert.equal(planOnboarding(state({ hasStoredKey: true, shim: { state: shimState, sdkTarget: 'win32-x64' } })).enableShim, false, shimState);
+    }
+    const mac = state({ hasStoredKey: true, keyEnv: { user: 'absent', inProcess: false, automatic: false }, shim: { state: 'not-installed', sdkTarget: 'darwin-arm64' } });
+    const plan = planOnboarding(mac);
+    assert.deepEqual([plan.shareKey, plan.enableShim], [false, true]);
+    assert.match(describeOnboardingPlan(plan, mac), /set ANTHROPIC_API_KEY in your environment yourself/);
+  });
+
+  it('words the key row of the status view', () => {
+    assert.match(describeKeyEnv({ user: 'owned', inProcess: false, automatic: true }), /set by Fast Claude.*Quit VS Code completely/);
+    assert.doesNotMatch(describeKeyEnv({ user: 'owned', inProcess: true, automatic: true }), /Quit VS Code/);
+    assert.match(describeKeyEnv({ user: 'absent', inProcess: false, automatic: true }), /Set Up/);
   });
 });
 

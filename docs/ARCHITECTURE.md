@@ -130,6 +130,7 @@ These were verified in VS Code 1.150's `out/vs/platform/agentHost/node/agentHost
 - **SDK members the agent host calls:** `query`, `startup`, `tool`, `createSdkMcpServer`, `deleteSession`, `forkSession`, `getSessionMessages`, `getSubagentMessages`, `listSubagents`, `listSessions`, `getSessionInfo`. Sessions start with `startup({ options })`, which returns a warm query; `query(...)` is also used.
 - **Options shape.** Agent-host options include `settings: { env: {...}, deniedMcpServers? }` as an **object**, and `settingSources: ['user', 'project', 'local']`. Later the agent host calls `applyFlagSettings({ effortLevel })`, which **merges** into the flag layer (per `sdk.d.ts`), so the injected `fastMode` survives.
 - **Native vs proxy sessions.** The agent host routes a session either through GitHub Copilot (transport kind *proxy*) or through the user's own Anthropic account (*native*). For proxy sessions it puts the Copilot proxy's `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` into `settings.env`. Native sessions have neither.
+- **Native account check** (verified in VS Code 1.151). The agent host lists native Claude models only when `accountInfo()` of a model-listing query reports a credential: a non-first-party `apiProvider`, a `tokenSource` other than `none`, or any `apiKeySource`. That query and native sessions run with the agent host's whole `process.env`, so `ANTHROPIC_API_KEY` in the user environment is enough: the real SDK 0.3.304 then reports `apiKeySource: "ANTHROPIC_API_KEY"`, and without a credential `tokenSource: "none"` (zero models). Copilot-routed sessions get a minimal env with `ANTHROPIC_API_KEY` removed.
 - The agent host sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` in `settings.env`.
 - The real `sdk.mjs` resolves its native binary with `createRequire(import.meta.url)`, so importing the real module **in place** (from the store) works.
 
@@ -195,6 +196,14 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 - **Windows:** PowerShell `[Environment]::SetEnvironmentVariable(name, value, 'User')`, which persists to `HKCU\Environment` and broadcasts `WM_SETTINGCHANGE`. It runs via `execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script])`, with name and value passed through environment variables of the child, never interpolated into the script. `get` reads the User scope.
 - **macOS and Linux:** no automatic setter (`automatic: false`). `set`/`unset` throw `ManualEnvVarSetupError` with instructions: `launchctl setenv` on macOS, `~/.config/environment.d/fast-opus.conf` on Linux. `get` reads what it can see (macOS: read-only `launchctl getenv`; Linux: that file). Because a value set elsewhere (a shell profile) stays invisible, a process that has the variable counts as `active` on these platforms, and `disable` hands out the manual removal step whenever this process loads the shim.
 
+### API key in the user environment (`apiKeyEnv.ts`)
+
+`ApiKeyEnv` puts the stored key into the user variable `ANTHROPIC_API_KEY` through the same `UserEnvVar`, so the Claude agent's native account check passes and the Claude Code extension, which reads `ANTHROPIC_API_KEY` from its environment, counts as signed in.
+
+- **Ownership.** `share(key)` writes `<home>/api-key-env.json` with a random salt and an HMAC-SHA-256 of the key, never the key. The variable counts as Fast Claude's only while its value still matches that fingerprint, so a value the user set or edited is never replaced (`share` returns `foreign`) or removed (`unshare` returns `kept`).
+- `updateIfOwned(key)` follows a changed stored key; `unshare()` is used by Clear API Key and the uninstall hook.
+- `status()` reports the user variable (`absent` / `owned` / `foreign`), whether this process already has `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, and whether the OS has an automatic setter. Without one (macOS, Linux) `share` returns `manual` and writes nothing.
+
 ### Manager (`shimManager.ts`)
 
 `ClaudeAgentShimManager` is VS Code-free. The extension passes in `appRoot`, `userDataPath` (derived from `context.globalStorageUri` in `hostPaths.ts`), `logsDir`, `extensionVersion` and, in tests, `home`, `envVar`, `processEnv`, `fetchImpl`, `sdkTarget`, `execPath`, `lockStaleMs` and `now`.
@@ -231,7 +240,7 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 
 ### Uninstall hook (`uninstallCore.ts`, `src/uninstall.ts`)
 
-`vscode:uninstall` runs `node ./dist/uninstall.js` under plain Node, so it must not import `vscode`. If the user env var equals the shim root, the hook unsets it. It sets `fastMode: false` in the shim config. The shim files are kept, because the still-running VS Code main process may point at them until it restarts. The hook never throws and prints what it did.
+`vscode:uninstall` runs `node ./dist/uninstall.js` under plain Node, so it must not import `vscode`. If the user env var equals the shim root, the hook unsets it. It removes `ANTHROPIC_API_KEY` when Fast Claude set it. It sets `fastMode: false` in the shim config. The shim files are kept, because the still-running VS Code main process may point at them until it restarts. The hook never throws and prints what it did.
 
 ## Part C: Extension integration
 
@@ -251,7 +260,8 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
   - Claude agent and Claude Code usage comes from Claude Code's session logs (`<config dir>/projects/**/*.jsonl`). Only `assistant` lines with `usage.speed: "fast"` count. A line's `entrypoint` starting with `sdk-` marks the Claude agent. The shared state keeps a byte offset per log, so only appended lines are read and a request is counted once across windows. A message is logged once per content block, so the last few message ids per log are remembered too.
   - A log without a stored offset (new, resumed or rewritten) only counts lines newer than the last scan, so history from before the counting started, or before a reset, is never added.
   - A scan runs at activation, on window focus, every 60 s while a window is focused, and when Show Status opens.
-- **Commands** (`commands.ts`): Set/Clear API key (secret storage; a key not starting with `sk-ant-` gets a warning but can still be saved), Show Status (a quick pick with actions), Enable/Disable/Repair for the Claude agent, Test Fast Mode, Benchmark, Reset Estimated Cost, Show Log. Repair runs only while the shim is installed (it offers Enable otherwise), and mentions a restart only when a fresh SDK copy was put in place.
+- **Set Up** (`onboarding.ts`, `commands.ts`): `planOnboarding` turns the stored key, the `ApiKeyEnv` status and the shim state into the steps still missing: ask for the key, share it through `ANTHROPIC_API_KEY`, enable the shim. A key already in the environment is neither asked for nor replaced, and a shim in `error` or `foreign-override` is left to Repair. The command shows one confirmation that names every change, including that the variable is unencrypted and readable by every program of the user, runs the steps, and offers `workbench.action.quit` because only a full restart applies the environment. After activation a notification offers the command once per user (a `globalState` flag) when something is left to set up; not in `ExtensionMode.Test`.
+- **Commands** (`commands.ts`): Set Up, Set/Clear API key (secret storage; a key not starting with `sk-ant-` gets a warning but can still be saved; a shared `ANTHROPIC_API_KEY` follows), Show Status (a quick pick with actions), Enable/Disable/Repair for the Claude agent, Test Fast Mode, Benchmark, Reset Estimated Cost, Show Log. Repair runs only while the shim is installed (it offers Enable otherwise), and mentions a restart only when a fresh SDK copy was put in place.
 - **Exported API** (`api.ts`): `{ apiVersion: 1, vendor, modelIds, agentSdkFastOptions(): { settings: { fastMode: true } }, getStatus(): Promise<{ copilot: SpeedState; claudeAgent: ShimStatus }> }`.
 
 ## Module map
@@ -261,6 +271,7 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 | `src/extension.ts` | Entry point: wires provider, shim manager, status bar, commands; background shim upkeep; test-mode isolation. |
 | `src/commands.ts` | Command handlers and the Show Status quick pick. |
 | `src/config.ts` | Reads and validates `fastOpus.*` settings (VS Code-free). |
+| `src/onboarding.ts` | What Set Up still has to do and how it is worded (VS Code-free). |
 | `src/api.ts` | The API returned from `activate()`. |
 | `src/statusBar.ts` | The status bar item and the estimated-cost item. |
 | `src/statusText.ts` | Status and cost wording shared by the tooltips and the status view (VS Code-free). |
@@ -293,6 +304,7 @@ Verified in CLI 2.1.304 (bundled with SDK 0.3.304) and with the real SDK and CLI
 | `src/shim/product.ts` | `product.json` `agentSdks.claude`, URL template, `.complete` marker format. |
 | `src/shim/sdkTarget.ts` | Mirror of VS Code's SDK target computation. |
 | `src/shim/envVar.ts` | User environment variable: Windows setter, macOS/Linux manual instructions. |
+| `src/shim/apiKeyEnv.ts` | `ANTHROPIC_API_KEY` in the user environment, with a fingerprint marker for ownership. |
 | `src/shim/lock.ts` | Cross-process directory lock with heartbeat. |
 | `src/shim/fsUtil.ts` | Atomic writes, rename retries, hard-link-or-copy tree, hashing. |
 | `src/shim/paths.ts` | Default `<home>` per OS. |
@@ -326,8 +338,8 @@ Compiled by `tsc` to `out/test/unit` and run with `node --test`.
 - `provider.fastState.test.ts` covers the state machine.
 - `shimGenerated.test.ts` and `shimDynamic.test.ts` generate shims against a fake SDK in a temp dir, import them, and check fastMode injection for every `settings` form, pass-through of other exports, live toggling, fail-safe pass-through, Copilot-routed sessions, log rotation, `prewarm`, and per-installation SDK selection.
 - `shimManager.test.ts` uses an injected env var and process env. It covers the state machine, the foreign-override refusal, store population (hard links from a fake VS Code cache, marker match and mismatch, download through an injected `fetch` serving a generated tgz, SHA-256 failure), GC, lock races, the install registry, and fastMode during long operations.
-- `shimSupport.test.ts` covers the Windows env var setter (injected `execFile`), manual instructions, the uninstall hook, the SDK target and product helpers.
-- `integration.modules.test.ts` covers config validation, redaction, the exported API, status wording and host paths.
+- `shimSupport.test.ts` covers the Windows env var setter (injected `execFile`), manual instructions, the uninstall hook, the API key variable (ownership, foreign values, no key on disk), the SDK target and product helpers.
+- `integration.modules.test.ts` covers config validation, redaction, the exported API, status wording, the Set Up plan and host paths.
 
 ### Real SDK integration (`test/integration/`, `npm run test:sdk`)
 
@@ -369,5 +381,6 @@ Keep these when changing the code:
 - Never write VS Code's own SDK cache (`<userData>/agent-host/sdk-cache`). Only read it and hard-link from it.
 - Never replace a foreign `VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT`, and only unset it when it points at the Fast Claude shim root.
 - Never modify Claude Code's settings files or session logs.
-- Never log or persist secrets. Redaction in `redact.ts` is a safety net, not a license.
+- Never log secrets, and never persist them in Fast Claude's own files. Redaction in `redact.ts` is a safety net, not a license. The one place the key goes besides secret storage is the user variable `ANTHROPIC_API_KEY`, only through Set Up and only after its confirmation said so.
+- Never replace or remove an `ANTHROPIC_API_KEY` that Fast Claude did not set.
 - Tests stay hermetic: temp dirs for every path, an injected env var setter, isolated `HOME`/`USERPROFILE`/`CLAUDE_CONFIG_DIR` for a real CLI, mock upstreams, dummy keys, no billed calls.

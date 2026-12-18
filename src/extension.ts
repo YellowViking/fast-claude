@@ -17,8 +17,9 @@ import { createFileCostStore } from './costStoreFile';
 import { CostTracker } from './costTracker';
 import { describeError, type Logger } from './log';
 import { createOutputLogger } from './outputLog';
+import { hasOnboardingWork, planOnboarding } from './onboarding';
 import { registerFastOpusProvider, type ProviderHandle } from './provider';
-import { ClaudeAgentShimManager, defaultFastOpusHome, type ShimStatus, type UserEnvVar } from './shim';
+import { ApiKeyEnv, ClaudeAgentShimManager, createDefaultUserEnvVar, defaultFastOpusHome, type ShimStatus, type UserEnvVar } from './shim';
 import { FastOpusStatusBar } from './statusBar';
 import { userDataPathFromGlobalStorage } from './hostPaths';
 
@@ -46,11 +47,14 @@ const BACKGROUND_UPKEEP_TIMEOUT_MS = 30 * 60_000;
 const FOCUS_REFRESH_MS = 30_000;
 /** A focused window looks for new usage in Claude Code's session logs this often. */
 const COST_SCAN_MS = 60_000;
+/** globalState flag: the one-time offer to run Set Up was shown. */
+const SETUP_OFFERED_KEY = 'fastOpus.setupOffered';
 
 class FastOpusController implements CommandHost, vscode.Disposable {
   readonly provider: ProviderHandle;
   readonly cost: CostTracker;
   readonly shim: ClaudeAgentShimManager;
+  readonly keyEnv: ApiKeyEnv;
   private readonly statusBar: FastOpusStatusBar;
   private readonly disposables: vscode.Disposable[] = [];
   /** Aborted on deactivate, so a background download does not outlive the extension host. */
@@ -87,14 +91,17 @@ class FastOpusController implements CommandHost, vscode.Disposable {
       onRequest: (info) => void this.cost.record('copilot', info),
     });
 
+    const envVar = testMode ? createMemoryUserEnvVar() : createDefaultUserEnvVar();
     this.shim = new ClaudeAgentShimManager({
       log,
       appRoot: vscode.env.appRoot,
       userDataPath: userDataPathFromGlobalStorage(context.globalStorageUri.fsPath),
       logsDir: context.logUri.fsPath,
       extensionVersion: String((context.extension.packageJSON as { version?: unknown }).version ?? '0.0.0'),
-      ...(testMode ? { home, envVar: createMemoryUserEnvVar() } : {}),
+      home,
+      envVar,
     });
+    this.keyEnv = new ApiKeyEnv(home, envVar);
 
     this.statusBar = new FastOpusStatusBar(
       {
@@ -154,6 +161,24 @@ class FastOpusController implements CommandHost, vscode.Disposable {
     } catch (err) {
       if (this.lifetime.signal.aborted) return;
       this.log.error('Claude agent shim upkeep failed', err);
+    }
+    void this.offerSetupOnce();
+  }
+
+  /** Once per user: a notification whose button runs the one-step setup. Never throws. */
+  private async offerSetupOnce(): Promise<void> {
+    try {
+      if (this.context.extensionMode === vscode.ExtensionMode.Test || this.context.globalState.get(SETUP_OFFERED_KEY)) return;
+      const [shim, keyEnv, key] = await Promise.all([this.refreshShimStatus(), this.keyEnv.status(), this.context.secrets.get(API_KEY_SECRET)]);
+      if (!hasOnboardingWork(planOnboarding({ hasStoredKey: key !== undefined, keyEnv, shim }))) return;
+      await this.context.globalState.update(SETUP_OFFERED_KEY, true);
+      const choice = await vscode.window.showInformationMessage(
+        "Fast Claude: set up your API key, VS Code's Claude agent and Claude Code in one step?",
+        'Set Up',
+      );
+      if (choice === 'Set Up') await vscode.commands.executeCommand(COMMANDS.setup);
+    } catch (err) {
+      this.log.warn(`Could not offer the setup: ${describeError(err)}`);
     }
   }
 
