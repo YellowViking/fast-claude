@@ -7,6 +7,7 @@ import { createFastOpusApi, type FastOpusApi } from './api';
 import { ClaudeCodeFastModels } from './claudeCode/fastModels';
 import { FastProxy } from './claudeCode/proxy';
 import { ClaudeCodeSettings } from './claudeCode/settings';
+import { offerSdkRestart } from './agentHostRestart';
 import { API_KEY_SECRET, COMMANDS, registerCommands, type CommandHost } from './commands';
 import {
   CONFIG_SECTION,
@@ -36,7 +37,7 @@ import {
   type UserEnvVar,
 } from './shim';
 import { FastOpusStatusBar } from './statusBar';
-import { describeClaudeCodeFastModels } from './statusText';
+import { describeClaudeCodeFastModels, sdkWaitingForAgentHost } from './statusText';
 import { userDataPathFromGlobalStorage } from './hostPaths';
 
 /**
@@ -57,8 +58,15 @@ function createMemoryUserEnvVar(): UserEnvVar {
   };
 }
 
-/** Background SDK downloads give up after this long (they are retried at the next start). */
+/** Background SDK downloads give up after this long (they are retried at the next start or check). */
 const BACKGROUND_UPKEEP_TIMEOUT_MS = 30 * 60_000;
+/**
+ * How often a window asks whether the Claude Agent SDK needs upkeep while VS Code keeps running. The
+ * question costs a few file reads; npm is asked only when the shim manager says a lookup is due.
+ */
+const SDK_CHECK_MS = 15 * 60_000;
+/** After upkeep that failed outright (not a lookup npm did not answer: the manager retries those), the next try. */
+const SDK_CHECK_RETRY_MS = 60 * 60_000;
 /** Window focus re-reads the shim status (shim.log, env var) at most this often. */
 const FOCUS_REFRESH_MS = 30_000;
 /** A focused window looks for new usage in Claude Code's session logs this often. */
@@ -106,6 +114,11 @@ class FastOpusController implements CommandHost, vscode.Disposable {
   private readonly claudeProjectsDir: string;
   private costScanInFlight: Promise<void> | undefined;
   private readonly costScanTimer: NodeJS.Timeout;
+  private readonly sdkCheckTimer: NodeJS.Timeout;
+  private sdkCheckInFlight = false;
+  private sdkCheckNotBefore = 0;
+  /** restartClaim() of the agent host restart this window last offered, or found offered by another window. */
+  private restartOffered: string | undefined;
 
   constructor(
     readonly context: vscode.ExtensionContext,
@@ -185,9 +198,13 @@ class FastOpusController implements CommandHost, vscode.Disposable {
         void this.refreshCost();
         // Agent sessions write shim.log in another process; re-read it so the tooltip is not stale.
         if (Date.now() - this.lastShimStatusAt > FOCUS_REFRESH_MS) {
-          void this.refreshShimStatus().catch((err) => this.log.warn(`Shim status refresh failed: ${describeError(err)}`));
+          void this.refreshShimStatus().then(
+            (status) => this.offerLoadedSdk(status),
+            (err) => this.log.warn(`Shim status refresh failed: ${describeError(err)}`),
+          );
         } else {
           void this.followOtherWindows();
+          void this.offerLoadedSdk(this.lastShimStatus);
         }
       }),
       ...registerCommands(this),
@@ -196,6 +213,8 @@ class FastOpusController implements CommandHost, vscode.Disposable {
       if (vscode.window.state.focused) void this.refreshCost();
     }, COST_SCAN_MS);
     this.costScanTimer.unref();
+    this.sdkCheckTimer = setInterval(() => void this.keepSdkCurrent(), SDK_CHECK_MS);
+    this.sdkCheckTimer.unref();
 
     const problem = baseUrlProblem(config());
     if (problem) log.warn(problem);
@@ -222,13 +241,74 @@ class FastOpusController implements CommandHost, vscode.Disposable {
           // After upkeep, so a regenerated config always ends up matching the setting.
           await this.shim.setFastMode(fastMode());
         }
-        await this.refreshShimStatus();
+        // The agent host may have started before a newer SDK was fetched.
+        void this.offerLoadedSdk(await this.refreshShimStatus());
       }
     } catch (err) {
       if (this.lifetime.signal.aborted) return;
       this.log.error('Claude agent shim upkeep failed', err);
     }
     void this.offerSetupOnce();
+  }
+
+  /**
+   * While VS Code keeps running: looks for a newer Claude Agent SDK when a lookup is due (and repairs
+   * a copy that went missing), the same upkeep as at activation. Every window has this timer; the
+   * store lock lets one do the work and the others then find nothing due. Never throws.
+   */
+  private async keepSdkCurrent(): Promise<void> {
+    if (this.sdkCheckInFlight || Date.now() < this.sdkCheckNotBefore) return;
+    const state = this.lastShimStatus?.state;
+    if (state !== 'active' && state !== 'pending-restart' && state !== 'error') return;
+    this.sdkCheckInFlight = true;
+    try {
+      const read = (): { fastMode: boolean; sdkVersion: string } => {
+        const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
+        return { fastMode: readClaudeAgentFastMode(config), sdkVersion: readClaudeAgentSdkVersion(config) };
+      };
+      if (await this.shim.upkeepDue(read())) {
+        const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(BACKGROUND_UPKEEP_TIMEOUT_MS)]);
+        try {
+          await this.shim.ensureUpToDate((msg) => this.log.info(`[shim] ${msg}`), signal, read());
+        } finally {
+          await this.shim.setFastMode(read().fastMode);
+        }
+        await this.refreshShimStatus();
+      }
+      // Not awaited: the notification stays open until the user answers it.
+      void this.offerLoadedSdk(this.lastShimStatus);
+    } catch (err) {
+      if (this.lifetime.signal.aborted) return;
+      this.sdkCheckNotBefore = Date.now() + SDK_CHECK_RETRY_MS;
+      this.log.error('Claude Agent SDK upkeep failed', err);
+    } finally {
+      this.sdkCheckInFlight = false;
+    }
+  }
+
+  /**
+   * One claim per agent host process. New SDK releases come out on most days: a VS Code that keeps
+   * running is asked once, and again only after its agent host did restart.
+   */
+  private restartClaim(status: ShimStatus): string {
+    return `sdk-restart-${this.shim.mainPid}-${status.loadedPid ?? 'none'}`;
+  }
+
+  /**
+   * When a newer SDK is set up than the running agent host has loaded: offers to restart the agent
+   * host, in the window the user is in, once for all windows of this VS Code. Never throws.
+   */
+  private async offerLoadedSdk(status: ShimStatus | undefined): Promise<void> {
+    try {
+      if (!status || !sdkWaitingForAgentHost(status) || !vscode.window.state.focused) return;
+      const claim = this.restartClaim(status);
+      if (this.restartOffered === claim) return;
+      this.restartOffered = claim;
+      if (!(await claimOnce(this.home, claim))) return;
+      await offerSdkRestart(this, status);
+    } catch (err) {
+      this.log.warn(`Could not offer to load the new Claude Agent SDK: ${describeError(err)}`);
+    }
   }
 
   /**
@@ -356,7 +436,8 @@ class FastOpusController implements CommandHost, vscode.Disposable {
   /**
    * Fetches the SDK version the setting now asks for and regenerates the shim. Every window of this
    * VS Code gets the event; the store lock lets one of them do the work, and the others then find it
-   * done. The window the user is in goes first and shows the progress and the result.
+   * done. The window the user is in goes first and shows the progress and the result, with the
+   * button that loads the version (a restart of the agent host).
    */
   private async applyClaudeAgentSdkVersion(): Promise<void> {
     try {
@@ -393,11 +474,15 @@ class FastOpusController implements CommandHost, vscode.Disposable {
         void vscode.window.showWarningMessage(`Fast Claude: ${problem}`);
         return;
       }
-      const choice = await vscode.window.showInformationMessage(
-        `Fast Claude: the Claude agent uses Claude Agent SDK ${status.shimSdkVersion ?? '-'} after you quit VS Code completely and start it again.${problem ? ` ${problem}` : ''}`,
-        'Quit VS Code',
-      );
-      if (choice === 'Quit VS Code') await vscode.commands.executeCommand('workbench.action.quit');
+      if (status.state === 'active' && status.loadedSdkVersion !== undefined && status.loadedSdkVersion === status.shimSdkVersion) {
+        // Back to the version the running agent host has: nothing to load.
+        void vscode.window.showInformationMessage(`Fast Claude: the Claude agent stays on Claude Agent SDK ${status.loadedSdkVersion}.${problem ? ` ${problem}` : ''}`);
+        return;
+      }
+      // Said here; the periodic check does not offer the same restart again.
+      this.restartOffered = this.restartClaim(status);
+      await claimOnce(this.home, this.restartOffered).catch(() => undefined);
+      await offerSdkRestart(this, status, problem);
     } catch (err) {
       if (this.lifetime.signal.aborted) return;
       this.log.error('Could not apply fastOpus.claudeAgent.sdkVersion to the shim', err);
@@ -419,6 +504,7 @@ class FastOpusController implements CommandHost, vscode.Disposable {
   dispose(): void {
     this.lifetime.abort(new Error('Fast Claude is shutting down.'));
     clearInterval(this.costScanTimer);
+    clearInterval(this.sdkCheckTimer);
     clearInterval(this.proxyTimer);
     this.proxy.dispose();
     for (const d of this.disposables.splice(0).reverse()) {

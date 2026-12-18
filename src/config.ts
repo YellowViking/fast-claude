@@ -104,7 +104,12 @@ export function readClaudeAgentFastMode(reader: ConfigReader): boolean {
   return readBoolean(reader, SETTINGS.claudeAgentFastMode, true);
 }
 
-/** '' (the Claude Agent SDK version VS Code ships), "latest", or a release version like 0.3.352. Anything else counts as ''. */
+/**
+ * "latest" (the default: Fast Claude keeps the Claude Agent SDK up to date), a release version like
+ * 0.3.352, or '' for the version VS Code ships, which the setting spells "vscode" or empty. Any
+ * other value counts as '' too: a typo must not start a download.
+ */
 export function readClaudeAgentSdkVersion(reader: ConfigReader): string {
-  return normalizeSdkSpec(reader.get<unknown>(SETTINGS.claudeAgentSdkVersion));
+  const value = reader.get<unknown>(SETTINGS.claudeAgentSdkVersion);
+  return value === undefined || value === null ? 'latest' : normalizeSdkSpec(value);
 }

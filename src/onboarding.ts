@@ -10,6 +10,8 @@ export interface OnboardingState {
   keyEnv: ApiKeyEnvStatus;
   shim: Pick<ShimStatus, 'state' | 'sdkTarget'>;
   claudeCode: Pick<ClaudeCodeSettingsStatus, 'state' | 'file'>;
+  /** fastOpus.claudeAgent.sdkVersion as readClaudeAgentSdkVersion() returns it. Absent: not mentioned. */
+  sdkVersion?: string;
 }
 
 export interface OnboardingPlan {
@@ -56,6 +58,23 @@ export function hasOnboardingWork(plan: OnboardingPlan): boolean {
   return plan.askForKey || plan.shareKey || plan.enableShim || plan.claudeCode;
 }
 
+/**
+ * Which Claude Agent SDK the Claude agent gets once the shim is set up, for a confirmation dialog:
+ * what is downloaded and what it changes on the bill. Empty for the version VS Code ships.
+ */
+export function describeSdkChoice(sdkVersion: string | undefined): string {
+  if (!sdkVersion) return '';
+  if (sdkVersion !== 'latest') {
+    return `The agent loads Claude Agent SDK ${sdkVersion} from npm while that is newer than the version VS Code ships (setting fastOpus.claudeAgent.sdkVersion).`;
+  }
+  return (
+    'Fast Claude also keeps the Claude Agent SDK that the agent loads up to date: it downloads the newest release from npm ' +
+    '(about 170 MB, verified against the registry) instead of the one VS Code ships, and looks for a newer one every 6 hours. ' +
+    'A newer SDK gives Fable 5.2 fast mode too ($16/$80 per MTok). ' +
+    'Set fastOpus.claudeAgent.sdkVersion to "vscode" to stay with the version VS Code ships.'
+  );
+}
+
 /** Everything adding the fast models to Claude Code changes, for a confirmation dialog. */
 export function describeClaudeCodeStep(file: string, signIn: boolean): string {
   return (
@@ -93,7 +112,8 @@ export function describeOnboardingPlan(plan: OnboardingPlan, state: OnboardingSt
         (state.keyEnv.automatic
           ? `This sets the user environment variable ${SDK_ROOT_ENV_VAR} for every VS Code installation of your user. `
           : `You then set the environment variable ${SDK_ROOT_ENV_VAR} yourself (Fast Claude shows the exact step). `) +
-        '"Fast Claude: Disable Fast Mode for Claude Agent" turns it off again.',
+        '"Fast Claude: Disable Fast Mode for Claude Agent" turns it off again.' +
+        (state.sdkVersion ? ` ${describeSdkChoice(state.sdkVersion)}` : ''),
     );
   }
   if (plan.claudeCode) {

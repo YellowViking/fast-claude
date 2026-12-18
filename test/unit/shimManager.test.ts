@@ -523,13 +523,78 @@ describe('a newer SDK from npm (fastOpus.claudeAgent.sdkVersion)', () => {
     const calls = npm.calls.length;
     let again = await m.ensureUpToDate(undefined, undefined, { sdkVersion: 'latest' });
     assert.deepEqual([npm.calls.length, again.lastSdkSource, again.shimSdkVersion], [calls, undefined, '1.2.0']);
-    // ...nor does one that does not know the setting; a day later "latest" is looked up and followed.
+    // ...nor does one that does not know the setting; some hours later "latest" is looked up and followed.
     f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot;
     await npm.publish('1.3.0');
-    clock += 25 * HOUR;
+    clock += 5 * HOUR;
+    again = await m.ensureUpToDate();
+    assert.deepEqual([npm.calls.length, again.shimSdkVersion], [calls, '1.2.0'], 'not yet');
+    clock += 2 * HOUR;
     again = await m.ensureUpToDate();
     assert.deepEqual([again.shimSdkVersion, again.lastSdkSource, again.problems], ['1.3.0', 'npm', []]);
     assert.deepEqual(await storeVersions(), ['1.0.0', '1.2.0', '1.3.0'], 'the version in use before stays for a running agent host');
+  });
+
+  it('a VS Code that keeps running is told when upkeep is due, without asking npm or starting a process', async () => {
+    await npm.publish('1.2.0');
+    const m = manager();
+    assert.equal(await m.upkeepDue({ sdkVersion: 'latest' }), false, 'not set up: activation and Enable take care of it');
+    await m.enable(undefined, undefined, { sdkVersion: 'latest' });
+    f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot;
+    const calls = npm.calls.length;
+    const checkedAt = new Date(clock).toISOString();
+    assert.equal((await m.status()).sdkCheckedAt, checkedAt);
+
+    assert.equal(await m.upkeepDue({ sdkVersion: 'latest' }), false);
+    clock += 5 * HOUR;
+    assert.equal(await m.upkeepDue({ sdkVersion: 'latest' }), false);
+    assert.equal(await m.upkeepDue(), false, 'without the setting, what the shim was generated for counts');
+    assert.equal(await m.upkeepDue({ sdkVersion: '' }), true, 'another setting');
+    clock += 2 * HOUR;
+    assert.equal(await m.upkeepDue({ sdkVersion: 'latest' }), true, 'a lookup is due');
+    assert.equal(npm.calls.length, calls, 'asking is free');
+
+    await npm.publish('1.3.0');
+    let s = await m.ensureUpToDate(undefined, undefined, { sdkVersion: 'latest' });
+    assert.deepEqual([s.shimSdkVersion, s.sdkCheckedAt], ['1.3.0', new Date(clock).toISOString()]);
+    assert.equal(await m.upkeepDue({ sdkVersion: 'latest' }), false);
+
+    // The newest release is in place already: the lookup is recorded, so it is not repeated at once.
+    clock += 7 * HOUR;
+    const before = npm.calls.length;
+    s = await m.ensureUpToDate(undefined, undefined, { sdkVersion: 'latest' });
+    assert.deepEqual([s.shimSdkVersion, s.lastSdkSource, npm.calls.length > before], ['1.3.0', 'store', true]);
+    assert.equal(await m.upkeepDue({ sdkVersion: 'latest' }), false);
+
+    // A lookup npm does not answer, with a newer copy in place: that copy stays, and npm is not asked at every check.
+    clock += 7 * HOUR;
+    npm.down = true;
+    s = await m.ensureUpToDate(undefined, undefined, { sdkVersion: 'latest' });
+    assert.deepEqual([s.shimSdkVersion, s.problems], ['1.3.0', []], 'the copy in use is kept');
+    assert.equal(await m.upkeepDue({ sdkVersion: 'latest' }), false);
+
+    // A copy that is no longer in place.
+    await fsp.rm(sdkBinaryFor(npmStoreDirFor(f.home, '1.3.0', TARGET), TARGET));
+    assert.equal(await m.upkeepDue({ sdkVersion: 'latest' }), true);
+  });
+
+  it('a lookup that failed with nothing newer in place is due again after an hour', async () => {
+    await npm.publish('1.2.0');
+    npm.down = true;
+    const m = manager();
+    await m.enable(undefined, undefined, { sdkVersion: 'latest' });
+    f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot;
+    assert.equal(await m.upkeepDue({ sdkVersion: 'latest' }), false);
+    clock += 2 * HOUR;
+    assert.equal(await m.upkeepDue({ sdkVersion: 'latest' }), true);
+    // An exact version that is in place, or the version VS Code ships, never needs a lookup.
+    npm.down = false;
+    await m.ensureUpToDate(undefined, undefined, { sdkVersion: '1.2.0' });
+    clock += 48 * HOUR;
+    assert.equal(await m.upkeepDue({ sdkVersion: '1.2.0' }), false);
+    await m.ensureUpToDate(undefined, undefined, { sdkVersion: '' });
+    clock += 48 * HOUR;
+    assert.deepEqual([await m.upkeepDue({ sdkVersion: '' }), (await m.status()).sdkCheckedAt], [false, undefined]);
   });
 
   it('a version that is not newer than VS Code\'s is not fetched, and clearing the setting returns to VS Code\'s version', async () => {
@@ -1020,7 +1085,23 @@ describe('store races, install registry and fast mode during long operations', (
     await fsp.appendFile(shimLogPath(here.shimRoot), entry(10, 'mine', 1000) + entry(11, 'theirs', 2000));
 
     let s = await here.status();
-    assert.deepEqual([s.shimSdkVersion, s.loadedSdkVersion, s.lastActivity?.model], ['1.0.0', '0.9.0', 'mine']);
+    assert.deepEqual([s.shimSdkVersion, s.loadedSdkVersion, s.loadedPid, s.lastActivity?.model], ['1.0.0', '0.9.0', 10, 'mine']);
+    assert.deepEqual(await here.loadedAgentHost(), { pid: 10, sdkVersion: '0.9.0' });
+    // The agent host was restarted: the new process is the one that counts, also while the old record is still there.
+    const restarted = path.join(loadedDirFor(here.shimRoot), '12.json');
+    await fsp.writeFile(restarted, `${JSON.stringify({ host: os.hostname(), install: '', at: new Date(Date.now() + 60_000).toISOString(), pid: 12, mainPid: 5000, sdkVersion: '1.0.0' })}\n`);
+    assert.deepEqual(await here.loadedAgentHost(), { pid: 12, sdkVersion: '1.0.0' });
+    assert.deepEqual(await here.agentHostAfterRestart(10, 0), { pid: 12, sdkVersion: '1.0.0' });
+    await fsp.rm(restarted);
+    assert.equal(await here.agentHostAfterRestart(10, 20, 5), undefined, 'the agent host from before the request does not count');
+    // The new process imports the shim a moment after the request.
+    const late = setTimeout(() => void writeLoaded(here.shimRoot, { pid: 13, mainPid: 5000, sdkVersion: '1.0.0' }), 30);
+    try {
+      assert.equal((await here.agentHostAfterRestart(10, 5_000, 10))?.pid, 13);
+    } finally {
+      clearTimeout(late);
+      await fsp.rm(path.join(loadedDirFor(here.shimRoot), '13.json'), { force: true });
+    }
     s = await f.manager({ mainPid: 6000, isAlive: () => true }).status();
     assert.deepEqual([s.loadedSdkVersion, s.lastActivity?.model], ['0.7.0', 'theirs']);
     s = await f.manager({ mainPid: 7000, isAlive: () => true }).status();

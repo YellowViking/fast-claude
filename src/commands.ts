@@ -1,5 +1,6 @@
 // Command handlers and the "Show Status" quick pick.
 import * as vscode from 'vscode';
+import { RESTART_AGENT_HOST_LABEL, canRestartAgentHost, offerSdkRestart, restartAgentHost } from './agentHostRestart';
 import type { ClaudeCodeFastModels, ClaudeCodeStatus } from './claudeCode/fastModels';
 import { CONFIG_SECTION, SETTINGS, readClaudeAgentFastMode, readClaudeAgentSdkVersion, readProviderConfig } from './config';
 import type { CostTracker } from './costTracker';
@@ -9,6 +10,7 @@ import { DEFAULT_BASE_URL } from './provider/types';
 import {
   describeClaudeCodeStep,
   describeOnboardingPlan,
+  describeSdkChoice,
   describeShareResult,
   hasOnboardingWork,
   planOnboarding,
@@ -30,6 +32,7 @@ import {
   describeShimState,
   describeSourceCost,
   describeSpeedState,
+  sdkWaitingForAgentHost,
 } from './statusText';
 
 export const COMMANDS = {
@@ -40,6 +43,7 @@ export const COMMANDS = {
   claudeAgentEnable: 'fastOpus.claudeAgent.enable',
   claudeAgentDisable: 'fastOpus.claudeAgent.disable',
   claudeAgentRepair: 'fastOpus.claudeAgent.repair',
+  claudeAgentRestartHost: 'fastOpus.claudeAgent.restartAgentHost',
   claudeCodeEnable: 'fastOpus.claudeCode.enable',
   claudeCodeDisable: 'fastOpus.claudeCode.disable',
   testFastMode: 'fastOpus.testFastMode',
@@ -86,6 +90,7 @@ export function registerCommands(host: CommandHost): vscode.Disposable[] {
     run(COMMANDS.claudeAgentEnable, () => enableClaudeAgent(host)),
     run(COMMANDS.claudeAgentDisable, () => disableClaudeAgent(host)),
     run(COMMANDS.claudeAgentRepair, () => repairClaudeAgent(host)),
+    run(COMMANDS.claudeAgentRestartHost, () => restartClaudeAgentHost(host)),
     run(COMMANDS.claudeCodeEnable, () => enableClaudeCode(host)),
     run(COMMANDS.claudeCodeDisable, () => disableClaudeCode(host)),
     run(COMMANDS.testFastMode, () => testFastMode(host)),
@@ -169,7 +174,15 @@ async function readOnboardingState(host: CommandHost): Promise<FullState> {
     host.context.secrets.get(API_KEY_SECRET),
     host.claudeCode.status(),
   ]);
-  return { hasStoredKey: key !== undefined, keyEnv, shim, key, claudeCode: claudeCodeStatus.settings, claudeCodeStatus };
+  return {
+    hasStoredKey: key !== undefined,
+    keyEnv,
+    shim,
+    key,
+    claudeCode: claudeCodeStatus.settings,
+    claudeCodeStatus,
+    sdkVersion: claudeAgentSdkVersionSetting(),
+  };
 }
 
 /** The agent host and other extensions read their environment once, so only quitting VS Code applies it. */
@@ -352,10 +365,12 @@ function enableDetail(): string {
     process.platform === 'win32'
       ? `• It sets the user environment variable ${SDK_ROOT_ENV_VAR}, which applies to every VS Code window and installation (Stable, Insiders) for your Windows user.\n`
       : `• It prepares the shim; you then set the environment variable ${SDK_ROOT_ENV_VAR} yourself (Fast Claude shows the exact step).\n`;
+  const sdk = describeSdkChoice(claudeAgentSdkVersionSetting());
   return (
     `Fast Claude makes the built-in Claude agent load a thin wrapper around its own Claude Agent SDK that opts into Claude Code's fast mode. ` +
     `Claude Code then sends speed "fast" for Opus 5.5 (fast-mode pricing, $8/$40 per MTok) and falls back to standard speed by itself when fast mode is rate-limited.\n\n` +
     scope +
+    (sdk ? `• ${sdk}\n` : '') +
     `• It takes effect only after you quit VS Code completely and start it again.\n` +
     `• It applies to Claude agent sessions that use your own Anthropic API key. Sessions routed through GitHub Copilot are not changed.\n` +
     `• Disabling or uninstalling the extension alone does not switch the shim off; use "Fast Claude: Disable Fast Mode for Claude Agent".\n\n` +
@@ -436,15 +451,43 @@ async function repairClaudeAgent(host: CommandHost): Promise<void> {
   );
   // The regenerated config must follow the setting (e.g. stay paused).
   await host.shim.setFastMode(fastMode);
-  await host.refreshShimStatus();
+  const after = await host.refreshShimStatus();
   host.log.info(`Claude agent shim repaired: state=${status.state}, SDK source=${status.lastSdkSource ?? 'none'}`);
   if (status.problems.length > 0) {
     await showProblems('Repair finished with remaining problems:', status);
     return;
   }
+  if (sdkWaitingForAgentHost(after)) {
+    // Repair asked npm again and found a newer release than the running agent host has loaded.
+    await offerSdkRestart(host, after, 'The shim was verified and regenerated.');
+    return;
+  }
   const fetched = status.lastSdkSource === 'download' || status.lastSdkSource === 'vscode-cache' || status.lastSdkSource === 'npm';
-  const restart = fetched && status.state === 'active' ? ' A fresh SDK copy was put in place; the Claude agent uses it after VS Code restarts.' : '';
+  const restart = fetched && status.state === 'active' ? ' A fresh SDK copy was put in place; the Claude agent uses it the next time its agent host starts.' : '';
   void vscode.window.showInformationMessage(`Fast Claude: the Claude agent shim was verified and regenerated.${restart}`);
+}
+
+/** Loads the SDK version that is set up into the running VS Code, by restarting its agent host. */
+async function restartClaudeAgentHost(host: CommandHost): Promise<void> {
+  const status = await host.refreshShimStatus();
+  if (!(await canRestartAgentHost())) {
+    void vscode.window.showInformationMessage(`Fast Claude: this VS Code cannot restart its agent host alone. ${RESTART_HINT}`);
+    return;
+  }
+  const waiting = sdkWaitingForAgentHost(status);
+  const confirm = await vscode.window.showWarningMessage(
+    'Restart the agent host?',
+    {
+      modal: true,
+      detail:
+        (waiting
+          ? `It then loads Claude Agent SDK ${waiting} instead of ${status.loadedSdkVersion ?? '-'}. `
+          : `It already runs the Claude Agent SDK that is set up${status.loadedSdkVersion ? ` (${status.loadedSdkVersion})` : ''}. `) +
+        'All windows of this VS Code share the agent host: agent sessions that are running in any of them are interrupted.',
+    },
+    RESTART_AGENT_HOST_LABEL,
+  );
+  if (confirm === RESTART_AGENT_HOST_LABEL) await restartAgentHost(host);
 }
 
 // --- Claude Code fast models ------------------------------------------------------------------
@@ -537,6 +580,14 @@ async function showStatus(host: CommandHost): Promise<void> {
   if (activity) items.push({ label: '$(pulse) Activity', description: activity.replace(/\n/g, ' ') });
   const sdkVersions = describeSdkVersions(shim);
   if (sdkVersions) items.push({ label: '$(package) Claude Agent SDK', description: sdkVersions });
+  const waitingSdk = sdkWaitingForAgentHost(shim);
+  if (waitingSdk && (await canRestartAgentHost())) {
+    items.push({
+      label: `$(debug-restart) ${RESTART_AGENT_HOST_LABEL}`,
+      description: `loads Claude Agent SDK ${waitingSdk} now; interrupts agent sessions that are running`,
+      action: exec(COMMANDS.claudeAgentRestartHost),
+    });
+  }
   for (const problem of shim.problems) items.push({ label: '$(warning) Problem', detail: problem });
   const installed = shim.state === 'active' || shim.state === 'pending-restart' || shim.state === 'error';
   if ((shim.state === 'not-installed' || shim.state === 'disabled-pending-restart') && shim.sdkTarget) {

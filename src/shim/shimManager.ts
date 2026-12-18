@@ -3,6 +3,7 @@
 import { promises as fsp } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Logger } from '../log';
 import { SDK_ROOT_ENV_VAR, ManualEnvVarSetupError, createDefaultUserEnvVar, type UserEnvVar } from './envVar';
 import { pathExists, samePath } from './fsUtil';
@@ -74,12 +75,17 @@ export interface ShimStatus {
   shimSdkVersion?: string;
   /**
    * SDK version the running agent host of this VS Code instance has loaded through the shim. It keeps
-   * that copy until VS Code quits, whatever any window registers meanwhile. Absent while the agent
-   * host has not loaded the shim (or loaded one from before Fast Claude recorded this).
+   * that copy until it exits (VS Code quits, or the agent host is restarted), whatever any window
+   * registers meanwhile. Absent while the agent host has not loaded the shim (or loaded one from
+   * before Fast Claude recorded this).
    */
   loadedSdkVersion?: string;
+  /** Process id of that agent host. */
+  loadedPid?: number;
   /** fastOpus.claudeAgent.sdkVersion as the shim was generated for ("latest" or a version). Absent: the version VS Code ships. */
   wantedSdkVersion?: string;
+  /** ISO time npm was last asked for wantedSdkVersion. */
+  sdkCheckedAt?: string;
   /** shimSdkVersion is newer than the one VS Code ships, on purpose (it came from npm). */
   sdkChosen?: boolean;
   sdkTarget?: string;
@@ -134,7 +140,8 @@ export interface ShimOperationOptions {
    */
   fastMode?: boolean;
   /**
-   * fastOpus.claudeAgent.sdkVersion: '' for the version VS Code ships, "latest", or a release version.
+   * fastOpus.claudeAgent.sdkVersion: "latest" (the newest release, which the extension asks for by
+   * default), a release version, or '' for the version VS Code ships.
    * A newer version than VS Code's comes from npm; anything else leaves VS Code's version in use.
    * Without it the value the shim was last generated for is kept.
    */
@@ -159,8 +166,12 @@ interface SdkChoice {
 
 /** A recorded install refreshes its timestamp at most this often (installs.json is otherwise rewritten on every start). */
 const SEEN_REFRESH_MS = 7 * 24 * 60 * 60_000;
-/** "latest" is looked up on npm at most this often, so that VS Code's start does not depend on the registry. */
-export const LATEST_CHECK_MS = 24 * 60 * 60_000;
+/**
+ * "latest" is looked up on npm at most this often, so that VS Code's start does not depend on the
+ * registry. Shorter than a day: a VS Code that is started once a day then finds a lookup due at
+ * every start, and one that keeps running has the newest release ready for its next start.
+ */
+export const LATEST_CHECK_MS = 6 * 60 * 60_000;
 /** After a failed lookup or download, the next try. */
 export const LOOKUP_RETRY_MS = 60 * 60_000;
 /** The config lock is held for a few file writes; a holder that is silent this long is stuck or gone. */
@@ -322,11 +333,11 @@ export class ClaudeAgentShimManager {
   }
 
   /**
-   * On activation and when fastOpus.claudeAgent.sdkVersion changes, when installed: if the SDK version
-   * to use (the one in product.json, or a newer one the setting asks for) differs from the one
-   * registered for this installation (or the shim/store is damaged, or an older Fast Claude generated
-   * it), fetch it and regenerate. Takes effect at the next agent host start. Also GCs unreferenced
-   * store versions.
+   * On activation, when fastOpus.claudeAgent.sdkVersion changes and whenever upkeepDue() says so, when
+   * installed: if the SDK version to use (the one in product.json, or a newer one the setting asks
+   * for) differs from the one registered for this installation (or the shim/store is damaged, or an
+   * older Fast Claude generated it), fetch it and regenerate. Takes effect at the next agent host
+   * start. Also GCs unreferenced store versions.
    */
   ensureUpToDate(progress?: (msg: string) => void, token?: AbortSignal, options: ShimOperationOptions = {}): Promise<ShimStatus> {
     return this.runExclusive(token, async (signal) => {
@@ -339,6 +350,44 @@ export class ClaudeAgentShimManager {
       const source = await this.refreshStoreAndShim(plan, progress, signal, { regenerate: false, sdkVersion: options.sdkVersion });
       return this.computeStatus([], source);
     });
+  }
+
+  /**
+   * Whether ensureUpToDate() has work for this VS Code instance right now: an npm lookup that is due
+   * ("latest" is looked up every LATEST_CHECK_MS, a failed one again after LOOKUP_RETRY_MS), another
+   * sdkVersion setting, or an SDK copy that is no longer in place. For a timer in a VS Code that
+   * keeps running: a few file reads and no process, unlike ensureUpToDate(), which reads the user
+   * environment first. False while this instance has no record; activation takes care of that.
+   */
+  async upkeepDue(options: ShimOperationOptions = {}): Promise<boolean> {
+    try {
+      const registered = (await readInstalls(this.shimRoot))[this.recordKey];
+      if (!registered) return false;
+      return !(await this.recordIsCurrent(registered, normalizeSdkSpec(options.sdkVersion ?? registered.wanted), await this.plan()));
+    } catch (err) {
+      this.log.trace(`[shim] could not tell whether an SDK lookup is due: ${(err as Error).message}`);
+      return false;
+    }
+  }
+
+  /** The running agent host of this VS Code instance and the SDK version it loaded through the shim. No process is started. */
+  async loadedAgentHost(): Promise<{ pid: number; sdkVersion: string } | undefined> {
+    const loaded = await this.loadedHere();
+    return loaded ? { pid: loaded.pid, sdkVersion: loaded.sdkVersion } : undefined;
+  }
+
+  /**
+   * After a restart of the agent host was requested: the new process, once it has imported the shim.
+   * Undefined when none did within `timeoutMs`. `previousPid` is the agent host from before the
+   * request; it may live a moment longer, and between the two nothing has the SDK loaded.
+   */
+  async agentHostAfterRestart(previousPid: number | undefined, timeoutMs: number, pollMs = 500): Promise<{ pid: number; sdkVersion: string } | undefined> {
+    for (let waited = 0; ; waited += pollMs) {
+      const loaded = await this.loadedAgentHost();
+      if (loaded && loaded.pid !== previousPid) return loaded;
+      if (waited >= timeoutMs) return undefined;
+      await sleep(pollMs);
+    }
   }
 
   // ---------------------------------------------------------------------------------------
@@ -740,7 +789,7 @@ export class ClaudeAgentShimManager {
         state = 'error';
         problems.push('The Fast Claude shim files are missing or damaged, so the Claude agent cannot load its SDK. Run "Fast Claude: Repair Claude Agent Shim".');
       } else if (expectedSdkVersion && record && !chosen && record.sdkVersion !== expectedSdkVersion) {
-        problems.push(`VS Code expects Claude Agent SDK ${expectedSdkVersion} but the shim uses ${record.sdkVersion}. Run Repair (or reload) to update; it applies after a full VS Code restart.`);
+        problems.push(`VS Code expects Claude Agent SDK ${expectedSdkVersion} but the shim uses ${record.sdkVersion}. Run Repair (or reload) to update; it applies once the agent host restarts.`);
       } else if (expectedSha && record && !(await isHealthySdkDir(record.sdkPath, record.marker ?? expectedSha, this.target))) {
         problems.push('The Claude Agent SDK copy used by the shim failed verification (marker, sdk.mjs or the claude binary is missing). Run Repair.');
       }
@@ -755,8 +804,9 @@ export class ClaudeAgentShimManager {
       fastMode,
       ...(expectedSdkVersion ? { expectedSdkVersion } : {}),
       ...(record?.sdkVersion ? { shimSdkVersion: record.sdkVersion } : {}),
-      ...(loaded ? { loadedSdkVersion: loaded.sdkVersion } : {}),
+      ...(loaded ? { loadedSdkVersion: loaded.sdkVersion, loadedPid: loaded.pid } : {}),
       ...(record?.wanted ? { wantedSdkVersion: record.wanted } : {}),
+      ...(record?.wanted && record.checkedAt ? { sdkCheckedAt: record.checkedAt } : {}),
       ...(chosen ? { sdkChosen: true } : {}),
       ...(this.target ? { sdkTarget: this.target } : {}),
       shimRoot: this.shimRoot,

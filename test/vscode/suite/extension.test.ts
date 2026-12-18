@@ -74,6 +74,11 @@ suite('Fast Claude extension', () => {
     for (const id of contributed) assert.ok(registered.has(id), `command ${id} is registered`);
   });
 
+  test('the Claude Agent SDK is kept up to date unless the setting says otherwise', () => {
+    const setting = vscode.workspace.getConfiguration('fastOpus').inspect<string>('claudeAgent.sdkVersion');
+    assert.equal(setting?.defaultValue, 'latest');
+  });
+
   test('exported API works', async () => {
     assert.equal(api.apiVersion, 1);
     assert.equal(api.vendor, 'fast-opus');

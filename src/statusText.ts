@@ -94,14 +94,25 @@ export function describeShimState(status: ShimStatus): string {
 /** The SDK version the shim loads next to the one VS Code ships, and what the setting asks for. */
 export function describeSdkVersions(status: ShimStatus): string | undefined {
   if (!status.shimSdkVersion && !status.expectedSdkVersion) return undefined;
-  const asked = status.wantedSdkVersion ? `setting fastOpus.claudeAgent.sdkVersion = ${status.wantedSdkVersion}` : undefined;
+  const checkedAt = status.wantedSdkVersion === 'latest' && status.sdkCheckedAt ? Date.parse(status.sdkCheckedAt) : Number.NaN;
+  const checked = Number.isNaN(checkedAt) ? '' : `, npm checked ${new Date(checkedAt).toLocaleString()}`;
+  const asked = status.wantedSdkVersion ? `setting fastOpus.claudeAgent.sdkVersion = ${status.wantedSdkVersion}${checked}` : undefined;
   // One agent host serves every window of this VS Code and keeps the copy it started with.
   const loaded =
     status.loadedSdkVersion && status.shimSdkVersion && status.loadedSdkVersion !== status.shimSdkVersion
-      ? `; this VS Code has ${status.loadedSdkVersion} loaded until you quit it completely and start it again`
+      ? `; this VS Code has ${status.loadedSdkVersion} loaded until its agent host restarts`
       : '';
   if (status.sdkChosen) return `shim ${status.shimSdkVersion ?? '-'} (${asked ?? 'chosen'}), VS Code ships ${status.expectedSdkVersion ?? '-'}${loaded}`;
   return `shim ${status.shimSdkVersion ?? '-'}, VS Code expects ${status.expectedSdkVersion ?? '-'}${asked ? ` (${asked}: nothing newer in use)` : ''}${loaded}`;
+}
+
+/**
+ * The SDK version that is set up but not in use yet: the agent host of this VS Code is running and
+ * started with another one. Undefined when there is nothing to restart for.
+ */
+export function sdkWaitingForAgentHost(status: ShimStatus): string | undefined {
+  const { shimSdkVersion: ready, loadedSdkVersion: loaded } = status;
+  return status.state === 'active' && ready && loaded && ready !== loaded ? ready : undefined;
 }
 
 /** Whether VS Code's Claude agent and Claude Code's sign-in entry have a key in their environment. */

@@ -7,7 +7,7 @@ import { createFastOpusApi } from '../../src/api';
 import { PROVIDER_SETTING_KEYS, baseUrlProblem, normalizeBaseUrl, readClaudeAgentFastMode, readClaudeAgentSdkVersion, readProviderConfig, type ConfigReader } from '../../src/config';
 import { CostTracker, dayKey, parseCostState, type CostStore } from '../../src/costTracker';
 import { userDataPathFromGlobalStorage } from '../../src/hostPaths';
-import { describeOnboardingPlan, hasOnboardingWork, planOnboarding, type OnboardingState } from '../../src/onboarding';
+import { describeOnboardingPlan, describeSdkChoice, hasOnboardingWork, planOnboarding, type OnboardingState } from '../../src/onboarding';
 import { estimateCostUsd } from '../../src/provider/pricing';
 import { DEFAULT_PROVIDER_CONFIG } from '../../src/provider/types';
 import { redactSecrets } from '../../src/redact';
@@ -24,6 +24,7 @@ import {
   describeSourceCost,
   describeSpeedState,
   formatUsd,
+  sdkWaitingForAgentHost,
   statusSeverity,
 } from '../../src/statusText';
 
@@ -44,10 +45,12 @@ describe('config', () => {
   it('returns the provider defaults for empty settings', () => {
     assert.deepEqual(readProviderConfig(reader({})), DEFAULT_PROVIDER_CONFIG);
     assert.equal(readClaudeAgentFastMode(reader({})), true);
-    assert.equal(readClaudeAgentSdkVersion(reader({})), '', 'the SDK version VS Code ships');
+    assert.equal(readClaudeAgentSdkVersion(reader({})), 'latest', 'Fast Claude keeps the SDK up to date unless told otherwise');
     assert.equal(readClaudeAgentSdkVersion(reader({ 'claudeAgent.sdkVersion': ' latest ' })), 'latest');
     assert.equal(readClaudeAgentSdkVersion(reader({ 'claudeAgent.sdkVersion': '0.3.352' })), '0.3.352');
-    assert.equal(readClaudeAgentSdkVersion(reader({ 'claudeAgent.sdkVersion': '../../x' })), '');
+    for (const shipped of ['vscode', '', '  ', '../../x', 7]) {
+      assert.equal(readClaudeAgentSdkVersion(reader({ 'claudeAgent.sdkVersion': shipped })), '', `${JSON.stringify(shipped)}: the SDK version VS Code ships`);
+    }
   });
 
   it('reads valid values and rejects or clamps invalid ones', () => {
@@ -169,9 +172,24 @@ describe('status wording', () => {
     // One agent host serves every window and keeps the copy it started with.
     assert.equal(
       describeSdkVersions(shimStatus({ ...versions, sdkChosen: true, wantedSdkVersion: 'latest', loadedSdkVersion: '0.3.304' })),
-      'shim 0.3.352 (setting fastOpus.claudeAgent.sdkVersion = latest), VS Code ships 0.3.304; this VS Code has 0.3.304 loaded until you quit it completely and start it again',
+      'shim 0.3.352 (setting fastOpus.claudeAgent.sdkVersion = latest), VS Code ships 0.3.304; this VS Code has 0.3.304 loaded until its agent host restarts',
     );
     assert.doesNotMatch(describeSdkVersions(shimStatus({ ...versions, sdkChosen: true, loadedSdkVersion: '0.3.352' })) ?? '', /loaded/);
+    // When npm was last asked is shown for "latest" only: an exact version is not looked up again.
+    const checkedAt = '2026-12-18T11:55:50Z';
+    const checked = describeSdkVersions(shimStatus({ ...versions, sdkChosen: true, wantedSdkVersion: 'latest', sdkCheckedAt: checkedAt })) ?? '';
+    assert.ok(checked.includes(`= latest, npm checked ${new Date(checkedAt).toLocaleString()})`), checked);
+    assert.doesNotMatch(describeSdkVersions(shimStatus({ ...versions, sdkChosen: true, wantedSdkVersion: '0.3.352', sdkCheckedAt: checkedAt })) ?? '', /npm checked/);
+    assert.doesNotMatch(describeSdkVersions(shimStatus({ ...versions, sdkChosen: true, wantedSdkVersion: 'latest', sdkCheckedAt: 'garbage' })) ?? '', /npm checked/);
+  });
+
+  it('an agent host restart is offered only when a running agent host has another SDK version loaded', () => {
+    const ready = { state: 'active', shimSdkVersion: '0.3.352' } as const;
+    assert.equal(sdkWaitingForAgentHost(shimStatus({ ...ready, loadedSdkVersion: '0.3.304' })), '0.3.352');
+    assert.equal(sdkWaitingForAgentHost(shimStatus({ ...ready, loadedSdkVersion: '0.3.352' })), undefined, 'already loaded');
+    assert.equal(sdkWaitingForAgentHost(shimStatus(ready)), undefined, 'no agent host is running: the next one loads it anyway');
+    assert.equal(sdkWaitingForAgentHost(shimStatus({ ...ready, state: 'pending-restart', loadedSdkVersion: '0.3.304' })), undefined, 'VS Code has to be quit first');
+    assert.equal(sdkWaitingForAgentHost(shimStatus({ ...ready, state: 'disabled-pending-restart', loadedSdkVersion: '0.3.304' })), undefined);
     assert.match(describeLastRequest({ at: 0, model: 'claude-opus-4-8', requestedSpeed: 'fast', observedSpeed: 'standard' }) ?? '', /answered by claude-opus-4-8/);
     assert.doesNotMatch(describeLastRequest({ at: 0, model: 'claude-opus-5-5', requestedSpeed: 'fast', observedSpeed: 'fast' }) ?? '', /answered by/);
     const fable = { at: 0, model: 'claude-fable-5-2', requestedModel: 'claude-fable-5-2', requestedSpeed: 'fast', observedSpeed: 'fast' } as const;
@@ -204,6 +222,20 @@ describe('one-step setup plan', () => {
     assert.match(text, /ANTHROPIC_API_KEY/);
     assert.match(text, /unencrypted/, 'the confirmation says where the key ends up');
     assert.match(text, /VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT/);
+    assert.doesNotMatch(text, /npm/);
+  });
+
+  it('the confirmation says which Claude Agent SDK the agent gets and what that costs', () => {
+    const latest = state({ sdkVersion: 'latest' });
+    const text = describeOnboardingPlan(planOnboarding(latest), latest);
+    assert.match(text, /newest release from npm.*170 MB.*every 6 hours/);
+    assert.match(text, /Fable 5\.2 fast mode too \(\$16\/\$80 per MTok\)/);
+    assert.match(text, /fastOpus\.claudeAgent\.sdkVersion to "vscode"/);
+    assert.match(describeSdkChoice('0.3.352'), /Claude Agent SDK 0\.3\.352 from npm/);
+    assert.deepEqual([describeSdkChoice(''), describeSdkChoice(undefined)], ['', ''], 'the version VS Code ships needs no words');
+    // Not mentioned when the shim is not what Set Up turns on.
+    const active = state({ sdkVersion: 'latest', shim: { state: 'active', sdkTarget: 'win32-x64' } });
+    assert.doesNotMatch(describeOnboardingPlan(planOnboarding(active), active), /npm/);
   });
 
   it('a stored key with the shim waiting for a restart only shares the key', () => {

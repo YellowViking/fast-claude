@@ -53,7 +53,7 @@ Then reload VS Code and run **Fast Claude: Set Up** (see [Set up in one step](#s
 
 1. **API key.** Asks for your Anthropic API key and stores it in VS Code's secret storage, for the Fast Claude models in Copilot Chat.
 2. **Key for the Claude agent and Claude Code.** Sets the **user** environment variable `ANTHROPIC_API_KEY` to that key. VS Code's built-in Claude agent lists its Claude models only when it finds an Anthropic credential of its own. Claude Code reads the variable through the sign-in entry of step 4; the variable alone does not sign the Claude Code extension in. Neither can read VS Code's secret storage.
-3. **Fast mode for the Claude agent.** The same as [Enable Fast Mode for Claude Agent](#turn-it-on).
+3. **Fast mode for the Claude agent.** The same as [Enable Fast Mode for Claude Agent](#turn-it-on), including the [newest Claude Agent SDK](#the-claude-agent-sdk-is-kept-up-to-date) from npm.
 4. **Fast models for Claude Code** (Windows). The same as [Add Fast Models to Claude Code](#claude-code): four picker rows, the address of the local proxy and a sign-in entry in Claude Code's settings file.
 5. Offers to quit VS Code. Start it again from the Start menu or taskbar: the agent host and other extensions read the environment only when VS Code starts.
 
@@ -104,6 +104,7 @@ VS Code runs its Claude agent in a separate *agent host* process. That process l
 
 1. Run **Fast Claude: Enable Fast Mode for Claude Agent** and confirm. Fast Claude will:
    - put a copy of the exact SDK version your VS Code expects under `%LOCALAPPDATA%\fast-opus\sdk-store`. The files are hard-linked from VS Code's own cache when its completion marker matches the SHA-256 in VS Code's `product.json`. Otherwise the same archive is downloaded from VS Code's CDN and verified against that SHA-256. VS Code's cache is only ever read.
+   - fetch the newest Claude Agent SDK release from npm as well, unless `fastOpus.claudeAgent.sdkVersion` says otherwise (see [The Claude Agent SDK is kept up to date](#the-claude-agent-sdk-is-kept-up-to-date)).
    - generate the shim in `%LOCALAPPDATA%\fast-opus\claude-sdk-shim`.
    - set the **user** environment variable `VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT` to the shim folder.
 2. **Quit VS Code completely and start it again from the Start menu or taskbar** (not from a terminal opened before the change, which still has the old environment).
@@ -113,38 +114,48 @@ The shim reads `fast-opus-shim.json` whenever a Claude agent session starts. **`
 
 **Avoid `/fast` in Claude agent chats.** With the shim active, `/fast` turns fast mode *off* for that chat ("Fast mode OFF (this session only)"), but with an API key it cannot turn it back on: the off switch overwrites the session's `fastMode` flag setting, and Claude Code then refuses `/fast` with "Fast mode is not available in the Agent SDK" (its own `/fast` opt-in applies only to claude.ai sign-ins). Start a new chat to get fast mode back. To check the state, use **Fast Claude: Show Status**.
 
-Claude Code itself decides which requests get `speed: "fast"`. Opus 5.5 gets it; models without fast mode (for example Sonnet) do not. With the Claude Code version VS Code ships (2.1.304), Fable 5.2 does not get it either; a [newer SDK](#use-a-newer-claude-agent-sdk) changes that. Claude Code also handles fast-mode cooldown and fallback on its own.
+Claude Code itself decides which requests get `speed: "fast"`. Opus 5.5 gets it; models without fast mode (for example Sonnet) do not. Fable 5.2 gets it with the [newer SDK](#the-claude-agent-sdk-is-kept-up-to-date) Fast Claude loads by default, and not with the Claude Code version VS Code ships (2.1.304). Claude Code also handles fast-mode cooldown and fallback on its own.
 
 Fast mode engages with only the `fastMode` opt-in. That holds even though the agent host sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, which skips Claude Code's org-level fast-mode check. Claude Code then treats the explicit flag-settings opt-in as sufficient. This was verified with the real SDK 0.3.304 and CLI 2.1.304 against a mock server. No `CLAUDE_CODE_SKIP_*` variables are needed or set.
 
-### Use a newer Claude Agent SDK
+### The Claude Agent SDK is kept up to date
 
-VS Code pins one Claude Agent SDK version (0.3.304 in VS Code 1.151) and with it one Claude Code version. Because the shim decides which copy the agent host loads, it can load a newer release instead:
+VS Code pins one Claude Agent SDK version (0.3.304 in VS Code 1.151) and with it one Claude Code version. New releases come out on most working days. Because the shim decides which copy the agent host loads, Fast Claude loads the newest release instead and keeps it current:
 
-1. Set **`fastOpus.claudeAgent.sdkVersion`** to `latest`, or to a version such as `0.3.352`. Empty (the default) means the version VS Code ships.
-2. Fast Claude looks the release up on the npm registry, downloads `@anthropic-ai/claude-agent-sdk` and the package with the `claude` binary for your platform (about 170 MB), checks both against the registry's sha512 integrity values, and regenerates the shim.
-3. Quit VS Code completely and start it again. **Fast Claude: Show Status** then reads, for example, *shim 0.3.352 (setting fastOpus.claudeAgent.sdkVersion = latest), VS Code ships 0.3.304*.
+1. Once the shim is enabled, Fast Claude looks the newest release up on the npm registry, downloads `@anthropic-ai/claude-agent-sdk` and the package with the `claude` binary for your platform (about 170 MB), checks both against the registry's sha512 integrity values, and regenerates the shim. This runs in the background.
+2. It looks again **every 6 hours**: when VS Code starts, and while it keeps running. A window asks every 15 minutes whether a lookup is due, which costs a few file reads; npm is contacted only when one is.
+3. A running agent host keeps the copy it started with. When a newer one is ready, one window offers **Restart Agent Host**, which loads it without quitting VS Code. Agent sessions that are running are interrupted, so it is a button and never automatic, and it is offered once per running agent host. Without it, the new version loads the next time VS Code starts. **Fast Claude: Restart Agent Host** does the same at any time.
+4. **Fast Claude: Show Status** then reads, for example, *shim 0.3.352 (setting fastOpus.claudeAgent.sdkVersion = latest, npm checked 12/18/2026, 11:55:50 AM), VS Code ships 0.3.304*.
 
-What it changes, measured with SDK 0.3.352 (Claude Code 2.1.352) against a mock server:
+**`fastOpus.claudeAgent.sdkVersion`** decides:
 
-- **Fable 5.2 gets fast mode** in the Claude agent. While the shim's fast mode is on, the plain *Fable* row is therefore billed at fast-mode prices ($16 / $80 per million tokens).
+| Value | The Claude agent loads |
+| --- | --- |
+| `latest` (default) | The newest release on npm, kept current as described above. |
+| `vscode`, or empty | The version this VS Code ships. Nothing is fetched from npm. |
+| A version such as `0.3.352` | That release, without further lookups. |
+
+What a newer SDK changes, measured with SDK 0.3.352 (Claude Code 2.1.352) against a mock server:
+
+- **Fable 5.2 gets fast mode** in the Claude agent. While the shim's fast mode is on, the plain *Fable* row is therefore billed at fast-mode prices ($16 / $80 per million tokens). Set `vscode` if you do not want that.
 - **Fable 5.2 has a 1M context window**, also in the *Claude Fable 5.2 (Fast, 1M)* row from [Claude Code](#claude-code).
 - Opus 5.5 (fast), Sonnet (no fast mode) and sessions routed through GitHub Copilot (passed through) behave as before.
 
 What to know:
 
-- **VS Code is only tested with the version it ships.** The agent host of VS Code 1.151 loaded 0.3.352, passed its account check and listed its models, and sessions shaped like the agent host's ran through the shim. A newer release can still break the Claude agent. Clear the setting and restart VS Code to go back.
+- **VS Code is only tested with the version it ships.** The agent host of VS Code 1.151 loaded 0.3.352, passed its account check and listed its models, and sessions shaped like the agent host's ran through the shim. A newer release can still break the Claude agent. Set `vscode` (or pin a version that worked) to go back; it applies with the same **Restart Agent Host** button.
+- **Each new release is another download of about 170 MB**, on most working days. The store keeps only the versions in use and a few recent ones (see below). Pin a version or set `vscode` on a metered connection.
 - The newer copy is used only while it is newer than the version VS Code ships. VS Code's own version always stays in the store, and the shim falls back to it when the newer copy is missing or fails its check.
-- `latest` is looked up once a day, at VS Code's start. A new release applies at the next full restart after that.
-- If npm cannot be reached or a download fails its check, the copy already in use stays. Without one, VS Code's version is used, the status view says why, and Fast Claude tries again after an hour (or at once with **Repair**).
+- If npm cannot be reached or a download fails its check, the copy already in use stays. Without one, VS Code's version is used, the status view says why, and Fast Claude tries again after an hour (or at once with **Repair**, which always asks npm).
+- **Restart Agent Host** uses VS Code's own *Developer: Restart Local Agent Host* command. A VS Code that does not have it gets the old instruction instead: quit VS Code completely and start it again.
 
 ### Keep it working
 
-- **Each time VS Code starts**, Fast Claude checks the shim. When VS Code moves to a new SDK version, when the shim was generated by another Fast Claude version, or when shim or store files are missing or damaged, it fetches what is needed and regenerates the shim. The change applies at the next full restart.
+- **Each time VS Code starts, and every 15 minutes while it runs**, Fast Claude checks the shim. When VS Code moves to a new SDK version, when npm has a newer release (looked up every 6 hours), when the shim was generated by another Fast Claude version, or when shim or store files are missing or damaged, it fetches what is needed and regenerates the shim. The change applies the next time the agent host starts: after **Restart Agent Host**, or the next time VS Code starts.
 - If VS Code updates before Fast Claude has caught up, the shim loads a verified copy of the new SDK version when one exists (in the store or in VS Code's own cache), and otherwise keeps the previous one. The status view shows when the loaded and expected versions differ.
 - VS Code windows coordinate through locks in `%LOCALAPPDATA%\fast-opus`, so several windows starting at once download an SDK version only once and never replace each other's files. A damaged copy is moved aside before the new one is moved in.
-- Older store copies are cleaned up. Fast Claude keeps the versions in use: the one VS Code ships, a newer one chosen with `fastOpus.claudeAgent.sdkVersion`, the previous one, any version a running agent host has loaded, and any version another VS Code registered in the last 60 days.
-- **Fast Claude: Repair Claude Agent Shim** re-verifies the stored SDK (completion marker, `sdk.mjs` and the `claude` binary), replaces a damaged copy and regenerates the shim. It keeps `fastOpus.claudeAgent.fastMode` as set. It only runs while the shim is enabled.
+- Older store copies are cleaned up. Fast Claude keeps the versions in use: the one VS Code ships, the newer one from npm, the previous one, any version a running agent host has loaded, and any version another VS Code registered in the last 60 days.
+- **Fast Claude: Repair Claude Agent Shim** re-verifies the stored SDK (completion marker, `sdk.mjs` and the `claude` binary), replaces a damaged copy, asks npm for the newest release at once and regenerates the shim. It keeps `fastOpus.claudeAgent.fastMode` as set. It only runs while the shim is enabled.
 - **Fast Claude: Disable Fast Mode for Claude Agent** turns fast mode off for new sessions right away (it also cancels a setup or SDK download in progress) and removes the environment variable. It removes the variable only if it still points at the Fast Claude shim. The shim stays loaded in pass-through mode until you restart VS Code.
 - **Disabling the extension is not enough.** A disabled (but still installed) extension runs no code, so the environment variable and the shim stay in place with fast mode as last set, and the SDK version is no longer updated. Run **Disable** first, or uninstall (see below).
 
@@ -152,18 +163,18 @@ What to know:
 
 Every VS Code window runs its own copy of Fast Claude, but all windows of one VS Code share one agent host. Stable, Insiders, a portable copy or `code --user-data-dir` are separate VS Code instances with their own settings, and they all share `%LOCALAPPDATA%\fast-opus`.
 
-- **One window does the work.** A changed setting reaches every window. One of them fetches the SDK and regenerates the shim; the others find it done. The window you are in shows the progress, and the result and the restart prompt appear once, not in every window.
+- **One window does the work.** A changed setting and a lookup that is due reach every window. One of them fetches the SDK and regenerates the shim; the others find it done. The window you are in shows the progress of a setting change, and the result and the **Restart Agent Host** prompt appear once, not in every window.
 - **Other windows follow.** Enable, Disable, pause and resume in one window show in the status of the other windows within about 10 seconds.
 - **Disable is for all of them and it stays.** It turns fast mode off for every window and every VS Code of your Windows user, also when another window is in the middle of an update, and nothing turns it back on until you run **Enable** or **Set Up** again.
 - **Each VS Code instance keeps its own SDK version and its own pause state.** Two instances with different `fastOpus.claudeAgent.sdkVersion` or `fastOpus.claudeAgent.fastMode` settings do not overwrite each other.
-- **A running agent host keeps the SDK it started with** until that VS Code quits. The store cleanup never removes a copy a running agent host has loaded, and the status view says when the loaded version differs from the one registered for the next start.
+- **A running agent host keeps the SDK it started with** until it is restarted or that VS Code quits. Restarting it affects every window of that VS Code, and no other VS Code instance. The store cleanup never removes a copy a running agent host has loaded, and the status view says when the loaded version differs from the one registered for the next start.
 - **Settings files and the key variable** (`~/.claude/settings.json`, `ANTHROPIC_API_KEY`) are changed by one window at a time.
 
 ### Limits
 
 - **Native sessions only.** The agent host routes a session either through GitHub Copilot (*proxy* mode) or through your own Anthropic account (*native* mode). Fast mode needs Claude Code's first-party Anthropic provider, which only native sessions use. It was tested with an API key (`ANTHROPIC_API_KEY`). Sessions signed in with a claude.ai subscription were not tested, and Claude Code may gate fast mode differently for them. The shim recognizes Copilot-routed sessions (VS Code passes the Copilot proxy's address and token in their settings) and passes them through unchanged. This was verified with the real SDK and CLI. The status view then reports the last call as *routed through GitHub Copilot*.
 - **The environment variable is user-global.** It applies to every VS Code window and installation started by your Windows user, including VS Code Insiders. Each VS Code instance (an installation together with its user data folder) that runs Fast Claude registers its own SDK version, and the shim loads the right one for the instance that starts it. A VS Code without Fast Claude loads a verified copy of its own SDK version if one exists, never a newer version another instance chose, and otherwise the version of the instance that last updated the shim. Its fast mode follows the value the instances with Fast Claude last set.
-- **A full restart is required** to start or stop loading the shim. A window reload is not enough.
+- **A full restart is required** to start or stop loading the shim. A window reload is not enough. Once the shim is loaded, a new SDK version needs only a restart of the agent host.
 - **Developer overrides are respected.** If `VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT` already points somewhere else, Fast Claude refuses to replace it and reports it in the status view.
 - **macOS and Linux.** No environment variable is set automatically. Enable prepares the shim and shows the exact `launchctl setenv` (macOS) or `~/.config/environment.d/fast-opus.conf` (Linux) step to do yourself. After a restart, a VS Code that has the variable counts as *Active*, also when Fast Claude cannot see where you set it (for example a shell profile). Disable then shows the matching removal step.
 - **The shim replaces VS Code's own SDK download and integrity check.** Fast Claude checks the same SHA-256, but it now owns the job of keeping the SDK current. A version from npm (`fastOpus.claudeAgent.sdkVersion`) is checked against the npm registry's sha512 values instead; that is the trust `npm install` gives, not Microsoft's pin.
@@ -207,7 +218,7 @@ What to know before turning it on:
 - **The rows use fast mode whatever Claude Code's own fast-mode setting says.** Claude Code asks Anthropic whether your organization allows fast mode in Claude Code, and refuses `/fast` when it does not. The rows do not go through that check, because the proxy adds `speed` itself. The API still decides whether your key gets fast mode. If it rejects `speed`, the rows fail with the API's error; use the built-in rows then.
 - **Claude Code then needs a VS Code window with Fast Claude running.** All Claude Code requests go through the proxy, for every model: the Claude Code extension, `claude` on the command line, and VS Code's Claude agent in sessions that use your own Anthropic account. While no such window is open, they fail with a connection error. That includes `claude` in a terminal while VS Code is closed, and the first seconds after VS Code starts.
 - **Disabling the extension is not enough.** A disabled or uninstalled extension serves no proxy, but the settings file still points at it. Run **Fast Claude: Remove Fast Models from Claude Code** first. Uninstalling removes the entries at the next VS Code start (see [Uninstall](#uninstall)).
-- **VS Code's Claude agent shows the rows too**, because it reads the same settings file. They work there in sessions that use your own Anthropic account. Sessions routed through GitHub Copilot do not go through the proxy. The Claude Code version bundled with VS Code (2.1.304) gives the *Claude Fable 5.2 (Fast, 1M)* row a 200K context window; with [a newer SDK](#use-a-newer-claude-agent-sdk) it gets 1M.
+- **VS Code's Claude agent shows the rows too**, because it reads the same settings file. They work there in sessions that use your own Anthropic account. Sessions routed through GitHub Copilot do not go through the proxy. With the [newer SDK](#the-claude-agent-sdk-is-kept-up-to-date) Fast Claude loads by default, the *Claude Fable 5.2 (Fast, 1M)* row gets its 1M context window; the Claude Code version bundled with VS Code (2.1.304) gives it 200K.
 - **What is already in the file stays.** Fast Claude leaves the file alone, and says so, when it already sets `ANTHROPIC_BASE_URL` to another address (or the environment does), or when it is not valid JSON. An `apiKeyHelper` of your own and picker rows of your own are kept.
 - The proxy always forwards to `https://api.anthropic.com`. `fastOpus.baseUrl` applies to the Copilot models only.
 
@@ -243,7 +254,8 @@ All commands are in the *Fast Claude* category.
 | Reset Estimated Cost | Asks for confirmation, then clears the estimated cost totals. |
 | Enable Fast Mode for Claude Agent | Sets up the shim and the environment variable (see above). |
 | Disable Fast Mode for Claude Agent | Turns it off for new sessions and removes the environment variable. |
-| Repair Claude Agent Shim | Re-verifies the SDK copy and regenerates the shim. |
+| Repair Claude Agent Shim | Re-verifies the SDK copy, asks npm for the newest release and regenerates the shim. |
+| Restart Agent Host (Loads an Updated Claude Agent SDK) | Asks for confirmation, then restarts the agent host of this VS Code so that it loads the SDK version that is set up. Interrupts agent sessions that are running. |
 | Add Fast Models to Claude Code | Adds the four picker rows, the proxy address and the sign-in entry to Claude Code's settings file and starts the proxy (see [Claude Code](#claude-code)). Run again, it repairs the setup. |
 | Remove Fast Models from Claude Code | Takes those entries out of the settings file again. |
 | Show Log | The *Fast Claude* output channel. Secrets are redacted. |
@@ -261,7 +273,7 @@ All commands are in the *Fast Claude* category.
 | `fastOpus.refusalFallback` | `true` | Server-side refusal fallback (`fallbacks: "default"`). |
 | `fastOpus.baseUrl` | `""` | API base URL for the Copilot models. |
 | `fastOpus.claudeAgent.fastMode` | `true` | Switch for the Claude agent shim (new sessions). |
-| `fastOpus.claudeAgent.sdkVersion` | `""` | Claude Agent SDK version the Claude agent loads through the shim: empty for the one VS Code ships, `latest`, or a version such as `0.3.352` (see [Use a newer Claude Agent SDK](#use-a-newer-claude-agent-sdk)). |
+| `fastOpus.claudeAgent.sdkVersion` | `latest` | Claude Agent SDK version the Claude agent loads through the shim: `latest` keeps it up to date from npm, `vscode` (or empty) is the one VS Code ships, or a version such as `0.3.352` (see [The Claude Agent SDK is kept up to date](#the-claude-agent-sdk-is-kept-up-to-date)). |
 
 All settings are application-scoped: they apply to every window, and a workspace's `.vscode/settings.json` cannot change them (for example raise the input budget or the effort). For the same reason Fast Claude also runs in untrusted workspaces (Restricted Mode).
 
