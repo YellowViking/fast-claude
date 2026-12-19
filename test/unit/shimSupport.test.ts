@@ -1,11 +1,27 @@
 // envVar implementations (no real writes), uninstall logic, SDK target and product helpers.
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'node:test';
 import { API_KEY_ENV_VAR, ApiKeyEnv } from '../../src/shim/apiKeyEnv';
-import { createManualUserEnvVar, createWindowsUserEnvVar, ManualEnvVarSetupError, SDK_ROOT_ENV_VAR, type ExecFileFn, type UserEnvVar } from '../../src/shim/envVar';
+import {
+  MAC_LAUNCH_AGENT_LABEL,
+  MAC_LOGIN_SCRIPT,
+  MAC_LOGIN_SCRIPT_NAME,
+  SDK_ROOT_ENV_VAR,
+  createLinuxUserEnvVar,
+  createMacUserEnvVar,
+  createWindowsUserEnvVar,
+  linuxEnvironmentDFile,
+  macLaunchAgentFile,
+  parseMacLaunchAgent,
+  restartHint,
+  restartStep,
+  type ExecFileFn,
+  type UserEnvVar,
+} from '../../src/shim/envVar';
 import { samePath } from '../../src/shim/fsUtil';
 import { defaultFastOpusHome } from '../../src/shim/paths';
 import { archiveSha256ForTarget, completeMarkerContent, expandSdkUrl, readClaudeSdkProductInfo } from '../../src/shim/product';
@@ -59,38 +75,169 @@ describe('Windows user env var (injected execFile)', () => {
   });
 });
 
-describe('manual (macOS/Linux) env var', () => {
-  it('set/unset throw instructions; Linux get reads our environment.d file', async () => {
+/** launchctl as far as Fast Claude uses it: setenv/unsetenv/getenv on a map, bootout recorded. */
+function fakeLaunchctl(): { exec: ExecFileFn; session: Map<string, string>; calls: string[][] } {
+  const session = new Map<string, string>();
+  const calls: string[][] = [];
+  const exec: ExecFileFn = async (file, args) => {
+    calls.push([file, ...args]);
+    const [verb, name, value] = args;
+    if (verb === 'setenv') session.set(name, value);
+    else if (verb === 'unsetenv') session.delete(name);
+    else if (verb === 'getenv') return { stdout: session.has(name) ? `${session.get(name)}\n` : '', stderr: '' };
+    return { stdout: '', stderr: '' };
+  };
+  return { exec, session, calls };
+}
+
+describe('macOS user env var (injected launchctl, temp home)', () => {
+  const withMac = async (fn: (t: { tmp: string; dataDir: string; plist: string; script: string; l: ReturnType<typeof fakeLaunchctl>; ev: UserEnvVar }) => Promise<void>): Promise<void> => {
+    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-mac-'));
+    try {
+      const l = fakeLaunchctl();
+      const dataDir = path.join(tmp, 'data');
+      const ev = createMacUserEnvVar({ execFile: l.exec, homeDir: tmp, env: {}, dataDir, uid: 501 });
+      await fn({ tmp, dataDir, plist: macLaunchAgentFile(tmp), script: path.join(dataDir, MAC_LOGIN_SCRIPT_NAME), l, ev });
+    } finally {
+      await fsp.rm(tmp, { recursive: true, force: true });
+    }
+  };
+  const exists = (p: string): Promise<boolean> => fsp.access(p).then(() => true, () => false);
+
+  it('set applies now through launchctl and at every login through a LaunchAgent; unset undoes both', () =>
+    withMac(async ({ tmp, plist, script, l, ev }) => {
+      assert.equal(plist, path.join(tmp, 'Library', 'LaunchAgents', `${MAC_LAUNCH_AGENT_LABEL}.plist`));
+      assert.equal(await ev.get('X_VAR'), undefined);
+      await ev.set('X_VAR', '/Users/me/.local/share/fast-opus/claude-sdk-shim');
+      assert.deepEqual(l.calls.at(-1), ['launchctl', 'setenv', 'X_VAR', '/Users/me/.local/share/fast-opus/claude-sdk-shim'], 'the value is an argument of its own');
+      assert.equal(await ev.get('X_VAR'), '/Users/me/.local/share/fast-opus/claude-sdk-shim');
+
+      await ev.set('ANTHROPIC_API_KEY', 'sk-ant-test');
+      const text = await fsp.readFile(plist, 'utf8');
+      assert.ok(!text.includes('\r'), 'LF only');
+      assert.match(text, /<key>Label<\/key>\s*<string>local\.fast-opus\.env<\/string>/);
+      assert.match(text, /<key>RunAtLoad<\/key>\s*<true\/>/);
+      assert.deepEqual([...parseMacLaunchAgent(text)], [['X_VAR', '/Users/me/.local/share/fast-opus/claude-sdk-shim'], ['ANTHROPIC_API_KEY', 'sk-ant-test']]);
+      assert.ok(text.includes(`<string>${script}</string>`), 'the job runs the login script');
+      assert.equal(await fsp.readFile(script, 'utf8'), MAC_LOGIN_SCRIPT);
+      if (process.platform !== 'win32') {
+        assert.equal((await fsp.stat(plist)).mode & 0o777, 0o600, 'the file may hold the API key');
+        assert.equal((await fsp.stat(script)).mode & 0o111, 0o111, 'launchd has to be able to run it');
+      }
+
+      await ev.unset('X_VAR');
+      assert.deepEqual([...parseMacLaunchAgent(await fsp.readFile(plist, 'utf8'))], [['ANTHROPIC_API_KEY', 'sk-ant-test']]);
+      assert.deepEqual([...l.session], [['ANTHROPIC_API_KEY', 'sk-ant-test']]);
+      assert.ok(!l.calls.some((c) => c[1] === 'bootout'), 'the job stays while a variable is left');
+
+      await ev.unset('ANTHROPIC_API_KEY');
+      assert.deepEqual([await exists(plist), await exists(script)], [false, false], 'nothing left behind with the last variable');
+      assert.deepEqual(l.calls.filter((c) => c[1] === 'bootout'), [['launchctl', 'bootout', 'gui/501/local.fast-opus.env']]);
+      assert.equal(l.session.size, 0);
+    }));
+
+  it('the login script sets exactly the pairs it is given, whatever characters they hold', { skip: process.platform === 'win32' }, async () => {
+    // The script calls /bin/launchctl by its full path; run a copy that calls a recorder instead.
+    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-login-'));
+    try {
+      const out = path.join(tmp, 'calls');
+      const recorder = path.join(tmp, 'launchctl');
+      await fsp.writeFile(recorder, `#!/bin/sh\nprintf '%s\\n' "$@" >> '${out}'\n`, { mode: 0o755 });
+      assert.ok(MAC_LOGIN_SCRIPT.includes('/bin/launchctl setenv "$1" "$2"'));
+      const script = path.join(tmp, 'login');
+      await fsp.writeFile(script, MAC_LOGIN_SCRIPT.replace('/bin/launchctl', `'${recorder}'`), { mode: 0o755 });
+      const tricky = `a b"c'd $(touch ${path.join(tmp, 'pwned')}) \`x\` & <y>`;
+      await new Promise<void>((resolve, reject) => execFile(script, ['ONE', tricky, 'TWO', '/p', 'ODD'], (err) => (err ? reject(err) : resolve())));
+      assert.deepEqual((await fsp.readFile(out, 'utf8')).split('\n'), ['setenv', 'ONE', tricky, 'setenv', 'TWO', '/p', '']);
+      assert.equal(await exists(path.join(tmp, 'pwned')), false, 'a value is never run');
+    } finally {
+      await fsp.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('survives XML in a value, keeps the old state when launchctl fails, and refuses what it cannot store', () =>
+    withMac(async ({ tmp, dataDir, plist, script, ev }) => {
+      const tricky = '/Users/a&b/<c>"d\'/shim';
+      await ev.set('X_VAR', tricky);
+      assert.equal(parseMacLaunchAgent(await fsp.readFile(plist, 'utf8')).get('X_VAR'), tricky);
+      assert.doesNotMatch(await fsp.readFile(plist, 'utf8'), /a&b|<c>/, 'escaped in the file');
+
+      await assert.rejects(ev.set('BAD NAME', 'x'), /Invalid environment variable name/);
+      await assert.rejects(ev.set('OK', ''), /empty/);
+      await assert.rejects(ev.set('OK', 'two\nlines'), /control characters/);
+
+      const failing = createMacUserEnvVar({ execFile: async (_f, args) => { if (args[0] === 'setenv') throw new Error('launchctl failed'); return { stdout: '', stderr: '' }; }, homeDir: tmp, env: {}, dataDir, uid: 501 });
+      await assert.rejects(failing.set('Y_VAR', '/p'), /launchctl failed/);
+      assert.deepEqual([...parseMacLaunchAgent(await fsp.readFile(plist, 'utf8'))], [['X_VAR', tricky]], 'a variable that was not set is not set at login either');
+      await ev.unset('X_VAR');
+      await assert.rejects(failing.set('Y_VAR', '/p'), /launchctl failed/);
+      assert.deepEqual([await exists(plist), await exists(script)], [false, false]);
+      const noLaunchctl = createMacUserEnvVar({ execFile: async () => { throw new Error('no launchctl'); }, homeDir: tmp, env: {}, dataDir });
+      assert.equal(await noLaunchctl.get('X_VAR'), undefined);
+    }));
+
+  it('two VS Code windows setting different variables at once both end up in the LaunchAgent', () =>
+    withMac(async ({ tmp, dataDir, plist, l }) => {
+      const windows = ['A_VAR', 'B_VAR', 'C_VAR', 'D_VAR'].map((name) => ({ name, ev: createMacUserEnvVar({ execFile: l.exec, homeDir: tmp, env: {}, dataDir, uid: 501 }) }));
+      await Promise.all(windows.map(({ name, ev }) => ev.set(name, `/${name}`)));
+      assert.deepEqual([...parseMacLaunchAgent(await fsp.readFile(plist, 'utf8')).keys()].sort(), ['A_VAR', 'B_VAR', 'C_VAR', 'D_VAR']);
+      await Promise.all(windows.map(({ name, ev }) => ev.unset(name)));
+      assert.equal(await exists(plist), false);
+      assert.deepEqual(await fsp.readdir(dataDir), [], 'no lock left');
+    }));
+});
+
+describe('Linux user env var (environment.d file, temp home)', () => {
+  it('writes one line per variable, keeps lines it did not write, and removes the file with its last line', async () => {
     const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-env-'));
     try {
-      const mac = createManualUserEnvVar('darwin', tmp, {});
-      assert.equal(mac.automatic, false);
-      await assert.rejects(mac.set('X_VAR', '/p'), (e: unknown) => e instanceof ManualEnvVarSetupError && /launchctl setenv X_VAR "\/p"/.test(e.instructions));
-      await assert.rejects(mac.unset('X_VAR'), /launchctl unsetenv X_VAR/);
-      const calls: string[][] = [];
-      const macRead = createManualUserEnvVar('darwin', tmp, {}, async (file, args) => {
-        calls.push([file, ...args]);
-        return { stdout: '/Users/me/.local/share/fast-opus/claude-sdk-shim\n', stderr: '' };
-      });
-      assert.equal(await macRead.get('X_VAR'), '/Users/me/.local/share/fast-opus/claude-sdk-shim');
-      assert.deepEqual(calls, [['launchctl', 'getenv', 'X_VAR']], 'read-only launchctl call');
-      const macFails = createManualUserEnvVar('darwin', tmp, {}, async () => {
-        throw new Error('no launchctl');
-      });
-      assert.equal(await macFails.get('X_VAR'), undefined);
-      const linux = createManualUserEnvVar('linux', tmp, {});
-      await assert.rejects(linux.set('X_VAR', '/p'), /environment\.d/);
-      assert.equal(await linux.get('X_VAR'), undefined);
+      const dataDir = path.join(tmp, 'data');
+      const linux = createLinuxUserEnvVar({ homeDir: tmp, env: {}, dataDir });
       const file = path.join(tmp, '.config', 'environment.d', 'fast-opus.conf');
-      await fsp.mkdir(path.dirname(file), { recursive: true });
-      await fsp.writeFile(file, '# c\nOTHER=1\nX_VAR="/home/me/.local/share/fast-opus/claude-sdk-shim"\n');
+      assert.equal(linuxEnvironmentDFile(tmp, {}), file);
+      assert.equal(linuxEnvironmentDFile(tmp, { XDG_CONFIG_HOME: path.join(tmp, 'xdg') }), path.join(tmp, 'xdg', 'environment.d', 'fast-opus.conf'));
+      assert.equal(await linux.get('X_VAR'), undefined);
+
+      await linux.set('X_VAR', '/home/me/.local/share/fast-opus/claude-sdk-shim');
+      assert.equal(await fsp.readFile(file, 'utf8'), 'X_VAR="/home/me/.local/share/fast-opus/claude-sdk-shim"\n');
       assert.equal(await linux.get('X_VAR'), '/home/me/.local/share/fast-opus/claude-sdk-shim');
+      if (process.platform !== 'win32') assert.equal((await fsp.stat(file)).mode & 0o777, 0o600, 'the file may hold the API key');
+
+      await fsp.writeFile(file, '# mine\nOTHER=1\nX_VAR="/old"\n');
+      await linux.set('X_VAR', '/new');
+      await linux.set('ANTHROPIC_API_KEY', 'sk-ant-test_-123');
+      assert.equal(await fsp.readFile(file, 'utf8'), '# mine\nOTHER=1\nX_VAR="/new"\nANTHROPIC_API_KEY="sk-ant-test_-123"\n');
+      assert.equal(await linux.get('OTHER'), '1');
+
+      await linux.unset('X_VAR');
+      await linux.unset('ANTHROPIC_API_KEY');
+      await linux.unset('NEVER_SET');
+      assert.equal(await fsp.readFile(file, 'utf8'), '# mine\nOTHER=1\n', "the user's lines stay");
+      await fsp.writeFile(file, '');
+      await linux.set('X_VAR', '/p');
+      await linux.unset('X_VAR');
+      await assert.rejects(fsp.access(file), 'an empty file is removed');
+
+      // environment.d would expand or unquote these.
+      for (const bad of ['a"b', 'a\\b', '$HOME/x', 'a`b`']) await assert.rejects(linux.set('X_VAR', bad), /Cannot store/, bad);
+      await assert.rejects(linux.set('X_VAR', ''), /empty/);
+      await assert.rejects(fsp.access(file));
+      assert.deepEqual(await fsp.readdir(dataDir), [], 'no lock left');
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }
   });
 });
 
+describe('restart wording per OS', () => {
+  it('names where VS Code is started from, and the new login Linux needs', () => {
+    assert.match(restartHint('win32'), /^Quit VS Code completely and start it again from the Start menu or taskbar/);
+    assert.match(restartHint('darwin'), /^Quit VS Code completely \(Cmd\+Q\) and start it again from the Dock or Finder/);
+    assert.match(restartHint('linux'), /^Log out and back in, then start VS Code again\.$/);
+    assert.equal(restartStep('darwin'), restartStep('win32'));
+    assert.match(restartStep('linux'), /^log out and back in/);
+  });
+});
 describe('uninstall hook logic', () => {
   const memEnv = (initial?: string): UserEnvVar & { values: Map<string, string> } => {
     const values = new Map<string, string>(initial ? [[SDK_ROOT_ENV_VAR, initial]] : []);
@@ -161,9 +308,9 @@ describe('claims shared by all VS Code windows', () => {
 
 describe('API key in the user environment', () => {
   const KEY = 'sk-ant-test-first';
-  const memEnv = (initial?: string, automatic = true): UserEnvVar & { values: Map<string, string> } => {
+  const memEnv = (initial?: string): UserEnvVar & { values: Map<string, string> } => {
     const values = new Map<string, string>(initial ? [[API_KEY_ENV_VAR, initial]] : []);
-    return { values, automatic, get: async (n) => values.get(n), set: async (n, v) => void values.set(n, v), unset: async (n) => void values.delete(n) };
+    return { values, get: async (n) => values.get(n), set: async (n, v) => void values.set(n, v), unset: async (n) => void values.delete(n) };
   };
   const withHome = async (fn: (home: string) => Promise<void>): Promise<void> => {
     const home = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-key-'));
@@ -178,7 +325,7 @@ describe('API key in the user environment', () => {
     withHome(async (home) => {
       const env = memEnv();
       const keyEnv = new ApiKeyEnv(home, env, {});
-      assert.deepEqual(await keyEnv.status(), { user: 'absent', inProcess: false, automatic: true });
+      assert.deepEqual(await keyEnv.status(), { user: 'absent', inProcess: false });
       assert.equal(await keyEnv.share(KEY), 'set');
       assert.equal(env.values.get(API_KEY_ENV_VAR), KEY);
       for (const file of await fsp.readdir(home)) assert.ok(!(await fsp.readFile(path.join(home, file), 'utf8')).includes(KEY), `${file} must not hold the key`);
@@ -231,13 +378,31 @@ describe('API key in the user environment', () => {
       assert.equal(await keyEnv.unshare(), 'removed', 'the replacement is still owned');
     }));
 
-  it('reports a process credential and writes nothing where the environment is manual', () =>
+  it('reports a credential this VS Code process already has', () =>
     withHome(async (home) => {
-      const env = memEnv(undefined, false);
-      const keyEnv = new ApiKeyEnv(home, env, { ANTHROPIC_AUTH_TOKEN: 'token' });
-      assert.deepEqual(await keyEnv.status(), { user: 'absent', inProcess: true, automatic: false });
-      assert.equal(await keyEnv.share(KEY), 'manual');
-      assert.equal(env.values.size, 0);
+      const keyEnv = new ApiKeyEnv(home, memEnv(), { ANTHROPIC_AUTH_TOKEN: 'token' });
+      assert.deepEqual(await keyEnv.status(), { user: 'absent', inProcess: true });
+    }));
+
+  it('shares, follows and removes the key the same way through the macOS and the Linux store', () =>
+    withHome(async (home) => {
+      const l = fakeLaunchctl();
+      const stores: [string, UserEnvVar][] = [
+        ['darwin', createMacUserEnvVar({ execFile: l.exec, homeDir: path.join(home, 'mac'), env: {}, dataDir: path.join(home, 'mac-data'), uid: 501 })],
+        ['linux', createLinuxUserEnvVar({ homeDir: path.join(home, 'linux'), env: {}, dataDir: path.join(home, 'linux-data') })],
+      ];
+      for (const [platform, env] of stores) {
+        const keyEnv = new ApiKeyEnv(path.join(home, `fast-opus-${platform}`), env, {});
+        assert.equal(await keyEnv.share(KEY), 'set', platform);
+        assert.equal(await env.get(API_KEY_ENV_VAR), KEY, platform);
+        assert.equal((await keyEnv.status()).user, 'owned', platform);
+        assert.equal(await keyEnv.updateIfOwned('sk-ant-test-second'), true, platform);
+        assert.equal(await env.get(API_KEY_ENV_VAR), 'sk-ant-test-second', platform);
+        assert.equal(await keyEnv.unshare(), 'removed', platform);
+        assert.equal(await env.get(API_KEY_ENV_VAR), undefined, platform);
+      }
+      assert.deepEqual(await fsp.readdir(path.join(home, 'mac')).catch(() => []), ['Library'], 'only the (now empty) LaunchAgents folder is left');
+      assert.deepEqual(await fsp.readdir(path.join(home, 'mac', 'Library', 'LaunchAgents')), []);
     }));
 
   it('the uninstall hook removes a shared key and leaves a foreign one', () =>

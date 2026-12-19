@@ -16,7 +16,9 @@ import { FAST_ROWS } from '../../src/claudeCode/rows';
 import { ClaudeCodeSettings } from '../../src/claudeCode/settings';
 import { createMemoryLogger } from '../../src/log';
 import { computeSdkTarget } from '../../src/shim';
+import { sdkBinaryName } from '../../src/shim/sdkStore';
 import { startCliUpstream, type CliUpstream } from '../mock/cliUpstream';
+import { isolatedUserDirs, systemEnv, vscodeUserDataDir } from '../platform';
 
 interface SdkMessage {
   type: string;
@@ -33,12 +35,12 @@ interface SdkModule {
 }
 
 const target = computeSdkTarget();
-const appData = process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming');
+const cliName = sdkBinaryName(target ?? process.platform);
 
 /** The newest complete Claude Agent SDK in VS Code's cache. */
 function findCachedSdk(): string | undefined {
   if (!target) return undefined;
-  const root = path.join(appData, 'Code', 'agent-host', 'sdk-cache', 'claude');
+  const root = path.join(vscodeUserDataDir(), 'agent-host', 'sdk-cache', 'claude');
   if (!existsSync(root)) return undefined;
   for (const version of readdirSync(root).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))) {
     const modules = path.join(root, version, target, 'node_modules', '@anthropic-ai');
@@ -55,7 +57,7 @@ function findExtensionCli(): string | undefined {
     .filter((name) => name.startsWith('anthropic.claude-code-'))
     .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
   for (const dir of dirs) {
-    const exe = path.join(root, dir, 'resources', 'native-binary', 'claude.exe');
+    const exe = path.join(root, dir, 'resources', 'native-binary', cliName);
     if (existsSync(exe) && statSync(exe).isFile()) return exe;
   }
   return undefined;
@@ -63,8 +65,7 @@ function findExtensionCli(): string | undefined {
 
 const sdkModules = findCachedSdk();
 const extensionCli = findExtensionCli();
-// The sign-in entry is a cmd.exe command line.
-const skipReason = process.platform !== 'win32' ? 'Windows only' : sdkModules ? false : "no completed Claude SDK in VS Code's cache";
+const skipReason = sdkModules ? false : "no completed Claude SDK in VS Code's cache";
 
 describe('Claude Code fast rows + real CLI (proxy, mock upstream)', { skip: skipReason, timeout: 10 * 60_000 }, () => {
   let tmp = '';
@@ -79,16 +80,7 @@ describe('Claude Code fast rows + real CLI (proxy, mock upstream)', { skip: skip
   before(async () => {
     assert.ok(sdkModules);
     tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fast-opus-cc-it-'));
-    const home = path.join(tmp, 'user');
-    const dirs = {
-      HOME: home,
-      USERPROFILE: home,
-      APPDATA: path.join(home, 'AppData', 'Roaming'),
-      LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
-      CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
-      TEMP: path.join(tmp, 'tmp'),
-      TMP: path.join(tmp, 'tmp'),
-    };
+    const dirs = isolatedUserDirs(tmp);
     for (const d of Object.values(dirs)) await fsp.mkdir(d, { recursive: true });
     workDir = path.join(tmp, 'work');
     await fsp.mkdir(workDir, { recursive: true });
@@ -106,11 +98,7 @@ describe('Claude Code fast rows + real CLI (proxy, mock upstream)', { skip: skip
     assert.deepEqual([status.settings.state, status.settings.rows, status.settings.signIn, status.proxy.kind], ['on', 4, 'helper', 'listening']);
 
     // Built explicitly: never the machine's real key. No ANTHROPIC_BASE_URL: the address must come from the settings file.
-    env = { ...dirs, ANTHROPIC_API_KEY: 'sk-ant-test-dummy', DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1' };
-    for (const k of ['PATH', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS']) {
-      const v = process.env[k];
-      if (v !== undefined) env[k] = v;
-    }
+    env = { ...systemEnv(), ...dirs, ANTHROPIC_API_KEY: 'sk-ant-test-dummy', DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1' };
     sdk = (await import(pathToFileURL(path.join(sdkModules, 'claude-agent-sdk', 'sdk.mjs')).href)) as SdkModule;
   });
 
@@ -203,7 +191,7 @@ describe('Claude Code fast rows + real CLI (proxy, mock upstream)', { skip: skip
 
   it("VS Code's Claude agent CLI lists the rows and sends them as the real model at fast speed", async (t) => {
     assert.ok(sdkModules && target);
-    await runRows(path.join(sdkModules, `claude-agent-sdk-${target}`, 'claude.exe'), (line) => t.diagnostic(line));
+    await runRows(path.join(sdkModules, `claude-agent-sdk-${target}`, cliName), (line) => t.diagnostic(line));
   });
 
   it("the Claude Code extension's CLI does the same", { skip: extensionCli ? false : 'the Claude Code extension is not installed' }, async (t) => {

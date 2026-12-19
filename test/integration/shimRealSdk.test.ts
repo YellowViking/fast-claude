@@ -12,8 +12,9 @@ import { pathToFileURL } from 'node:url';
 import { createMemoryLogger } from '../../src/log';
 import { ClaudeAgentShimManager, SDK_ROOT_ENV_VAR, computeSdkTarget, type UserEnvVar } from '../../src/shim';
 import { shimEntryFor } from '../../src/shim/shimFiles';
-import { storeDirFor } from '../../src/shim/sdkStore';
+import { sdkBinaryName, storeDirFor } from '../../src/shim/sdkStore';
 import { startCliUpstream, type CliUpstream } from '../mock/cliUpstream';
+import { isolatedUserDirs, systemEnv, tempBaseNearUserData, vscodeUserDataDir } from '../platform';
 
 // --- The slice of the SDK surface this test uses (the module is loaded at runtime). -------
 interface SdkMessage {
@@ -37,10 +38,8 @@ interface SdkModule {
   __fastOpus: { selected: { sdkVersion: string; source: string } };
 }
 
-const appData = process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming');
-const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
 const target = computeSdkTarget();
-const vscodeUserData = path.join(appData, 'Code');
+const vscodeUserData = vscodeUserDataDir();
 
 function findCachedSdk(): { version: string; sha256: string } | undefined {
   if (!target) return undefined;
@@ -66,7 +65,6 @@ function memoryEnvVar(): UserEnvVar & { values: Map<string, string> } {
   const values = new Map<string, string>();
   return {
     values,
-    automatic: true,
     get: async (n) => values.get(n),
     set: async (n, v) => void values.set(n, v),
     unset: async (n) => void values.delete(n),
@@ -84,8 +82,7 @@ describe('shim + real Claude Agent SDK + real CLI (mock upstream)', { skip: skip
 
   before(async () => {
     assert.ok(cached);
-    // Same volume as %APPDATA% so the store can hard-link instead of copying ~290 MB.
-    const tempBase = path.join(localAppData, 'Temp');
+    const tempBase = tempBaseNearUserData();
     await fsp.mkdir(tempBase, { recursive: true });
     tmp = await fsp.mkdtemp(path.join(tempBase, 'fast-opus-it-'));
     const appRoot = path.join(tmp, 'app');
@@ -120,7 +117,7 @@ describe('shim + real Claude Agent SDK + real CLI (mock upstream)', { skip: skip
     const status = await manager.enable();
     assert.equal(status.state, 'pending-restart', JSON.stringify(status));
     assert.equal(envVar.values.get(SDK_ROOT_ENV_VAR), manager.shimRoot);
-    const exe = path.join(storeDirFor(path.join(tmp, 'home'), cached.version, target!), 'node_modules', '@anthropic-ai', `claude-agent-sdk-${target}`, process.platform === 'win32' ? 'claude.exe' : 'claude');
+    const exe = path.join(storeDirFor(path.join(tmp, 'home'), cached.version, target!), 'node_modules', '@anthropic-ai', `claude-agent-sdk-${target}`, sdkBinaryName(target!));
     if (existsSync(exe)) assert.ok(statSync(exe).nlink >= 2, 'store binary should be a hard link into the VS Code cache');
 
     upstream = await startCliUpstream();
@@ -131,27 +128,13 @@ describe('shim + real Claude Agent SDK + real CLI (mock upstream)', { skip: skip
     assert.match(readFileSync(shimEntryFor(manager.shimRoot), 'utf8'), /const real = await import\(/);
     assert.deepEqual([sdk.__fastOpus.selected.source, sdk.__fastOpus.selected.sdkVersion], ['install', cached.version]);
 
-    const home = path.join(tmp, 'user');
-    const dirs = {
-      HOME: home,
-      USERPROFILE: home,
-      APPDATA: path.join(home, 'AppData', 'Roaming'),
-      LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
-      CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
-      TEMP: path.join(tmp, 'tmp'),
-      TMP: path.join(tmp, 'tmp'),
-    };
+    const dirs = isolatedUserDirs(tmp);
     for (const d of Object.values(dirs)) await fsp.mkdir(d, { recursive: true });
     workDir = path.join(tmp, 'work');
     await fsp.mkdir(workDir, { recursive: true });
 
     // Built explicitly: never inherit the machine's real ANTHROPIC_API_KEY or settings.
-    isolatedEnv = { ...dirs, ANTHROPIC_API_KEY: 'sk-ant-test-dummy', ANTHROPIC_BASE_URL: upstream.url, DISABLE_AUTOUPDATER: '1' };
-    // Non-secret system variables the CLI needs to find Git Bash, the shell and system DLLs.
-    for (const k of ['PATH', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS']) {
-      const v = process.env[k];
-      if (v !== undefined) isolatedEnv[k] = v;
-    }
+    isolatedEnv = { ...systemEnv(), ...dirs, ANTHROPIC_API_KEY: 'sk-ant-test-dummy', ANTHROPIC_BASE_URL: upstream.url, DISABLE_AUTOUPDATER: '1' };
   });
 
   after(async () => {

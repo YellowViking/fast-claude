@@ -151,7 +151,7 @@ describe('status wording', () => {
     assert.match(standardOnly, /^Standard speed only \(the API rejected fast mode: This model does not support/);
     assert.equal(standardOnly.match(/reject/gi)?.length, 1, 'no "rejected: Fast mode was rejected" repetition');
     assert.match(standardOnly, /new API key/);
-    assert.match(describeShimState(shimStatus({ state: 'pending-restart' })), /Quit VS Code completely/);
+    assert.match(describeShimState(shimStatus({ state: 'pending-restart' }), 'darwin'), /Quit VS Code completely/);
     assert.match(describeShimState(shimStatus({ state: 'active', fastMode: false })), /fast mode off/);
     assert.equal(statusSeverity({ kind: 'fast' }, shimStatus()), 'ok');
     assert.equal(statusSeverity({ kind: 'fast' }, shimStatus({ state: 'error' })), 'warning');
@@ -208,7 +208,7 @@ describe('status wording', () => {
 describe('one-step setup plan', () => {
   const state = (over: Partial<OnboardingState> = {}): OnboardingState => ({
     hasStoredKey: false,
-    keyEnv: { user: 'absent', inProcess: false, automatic: true },
+    keyEnv: { user: 'absent', inProcess: false },
     shim: { state: 'not-installed', sdkTarget: 'win32-x64' },
     claudeCode: { state: 'on', file: 'C:\\Users\\me\\.claude\\settings.json' },
     ...over,
@@ -245,7 +245,7 @@ describe('one-step setup plan', () => {
 
   it('adds the fast models to Claude Code only when its settings file can be changed safely', () => {
     const file = 'C:\\Users\\me\\.claude\\settings.json';
-    const ready = { hasStoredKey: true, keyEnv: { user: 'owned', inProcess: true, automatic: true }, shim: { state: 'active', sdkTarget: 'win32-x64' } } as const;
+    const ready = { hasStoredKey: true, keyEnv: { user: 'owned', inProcess: true }, shim: { state: 'active', sdkTarget: 'win32-x64' } } as const;
     const off = state({ ...ready, claudeCode: { state: 'off', file } });
     const plan = planOnboarding(off);
     assert.deepEqual([plan.claudeCode, plan.claudeCodeSignIn, plan.needsRestart, hasOnboardingWork(plan)], [true, true, false, true]);
@@ -256,12 +256,12 @@ describe('one-step setup plan', () => {
     assert.match(text, /only while a VS Code window with Fast Claude enabled is open/);
     assert.match(text, /whatever Claude Code's own fast-mode setting/);
 
-    for (const blocked of ['blocked', 'unreadable', 'unsupported', 'on'] as const) {
+    for (const blocked of ['blocked', 'unreadable', 'on'] as const) {
       const p = planOnboarding(state({ ...ready, claudeCode: { state: blocked, file } }));
       assert.deepEqual([p.claudeCode, hasOnboardingWork(p)], [false, false], blocked);
     }
     // No key in the user environment and none on its way: the rows are added, the sign-in entry is not.
-    const noKey = state({ ...ready, keyEnv: { user: 'absent', inProcess: true, automatic: true }, claudeCode: { state: 'off', file } });
+    const noKey = state({ ...ready, keyEnv: { user: 'absent', inProcess: true }, claudeCode: { state: 'off', file } });
     assert.deepEqual([planOnboarding(noKey).claudeCode, planOnboarding(noKey).claudeCodeSignIn], [true, false]);
     assert.doesNotMatch(describeOnboardingPlan(planOnboarding(noKey), noKey), /apiKeyHelper/);
     // A fresh install shares the key in the same run, so the sign-in entry comes with it.
@@ -269,27 +269,40 @@ describe('one-step setup plan', () => {
   });
 
   it('a key that is already in the environment is neither asked for nor replaced', () => {
-    const userSet = planOnboarding(state({ keyEnv: { user: 'foreign', inProcess: false, automatic: true } }));
+    const userSet = planOnboarding(state({ keyEnv: { user: 'foreign', inProcess: false } }));
     assert.deepEqual([userSet.askForKey, userSet.shareKey, userSet.needsRestart], [false, false, true]);
-    const loaded = planOnboarding(state({ keyEnv: { user: 'absent', inProcess: true, automatic: true }, shim: { state: 'active', sdkTarget: 'win32-x64' } }));
+    const loaded = planOnboarding(state({ keyEnv: { user: 'absent', inProcess: true }, shim: { state: 'active', sdkTarget: 'win32-x64' } }));
     assert.equal(hasOnboardingWork(loaded), false);
     assert.equal(loaded.needsRestart, false);
   });
 
-  it('leaves a broken or foreign shim alone and does not share the key where the environment is manual', () => {
+  it('leaves a broken or foreign shim alone', () => {
     for (const shimState of ['error', 'foreign-override'] as const) {
       assert.equal(planOnboarding(state({ hasStoredKey: true, shim: { state: shimState, sdkTarget: 'win32-x64' } })).enableShim, false, shimState);
     }
-    const mac = state({ hasStoredKey: true, keyEnv: { user: 'absent', inProcess: false, automatic: false }, shim: { state: 'not-installed', sdkTarget: 'darwin-arm64' } });
-    const plan = planOnboarding(mac);
-    assert.deepEqual([plan.shareKey, plan.enableShim], [false, true]);
-    assert.match(describeOnboardingPlan(plan, mac), /set ANTHROPIC_API_KEY in your environment yourself/);
+  });
+
+  it('plans the same steps on every OS; only the restart wording differs', () => {
+    const plans = (['win32-x64', 'darwin-arm64', 'linux-x64'] as const).map((sdkTarget) => {
+      const s = state({ shim: { state: 'not-installed', sdkTarget }, claudeCode: { state: 'off', file: '/home/me/.claude/settings.json' } });
+      return { s, plan: planOnboarding(s) };
+    });
+    for (const { plan } of plans) {
+      assert.deepEqual(plan, { askForKey: true, shareKey: true, enableShim: true, claudeCode: true, claudeCodeSignIn: true, needsRestart: true });
+    }
+    const [{ s, plan }] = plans;
+    const text = (platform: NodeJS.Platform): string => describeOnboardingPlan(plan, s, platform);
+    assert.match(text('win32'), /apply after you quit VS Code completely and start it again\.$/);
+    assert.equal(text('darwin'), text('win32'));
+    assert.match(text('linux'), /apply after you log out and back in and start VS Code again\.$/);
+    assert.doesNotMatch(text('darwin') + text('linux'), /yourself/, 'no manual step on any OS');
   });
 
   it('words the key row of the status view', () => {
-    assert.match(describeKeyEnv({ user: 'owned', inProcess: false, automatic: true }), /set by Fast Claude.*Quit VS Code completely/);
-    assert.doesNotMatch(describeKeyEnv({ user: 'owned', inProcess: true, automatic: true }), /Quit VS Code/);
-    assert.match(describeKeyEnv({ user: 'absent', inProcess: false, automatic: true }), /Set Up/);
+    assert.match(describeKeyEnv({ user: 'owned', inProcess: false }, 'win32'), /set by Fast Claude.*Quit VS Code completely/);
+    assert.match(describeKeyEnv({ user: 'owned', inProcess: false }, 'linux'), /set by Fast Claude.*Log out and back in/);
+    assert.doesNotMatch(describeKeyEnv({ user: 'owned', inProcess: true }), /Quit VS Code/);
+    assert.match(describeKeyEnv({ user: 'absent', inProcess: false }), /Set Up/);
   });
 });
 

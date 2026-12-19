@@ -2,7 +2,7 @@
 // VS Code-free so it can be unit-tested.
 import type { ClaudeCodeSettingsStatus } from './claudeCode/settings';
 import { DEFAULT_BASE_URL } from './provider/types';
-import { API_KEY_ENV_VAR, SDK_ROOT_ENV_VAR, type ApiKeyEnvStatus, type ShareResult, type ShimStatus } from './shim';
+import { API_KEY_ENV_VAR, SDK_ROOT_ENV_VAR, restartStep, type ApiKeyEnvStatus, type ShareResult, type ShimStatus } from './shim';
 
 export interface OnboardingState {
   /** A key is in VS Code's secret storage. */
@@ -39,7 +39,7 @@ export function planOnboarding(state: OnboardingState): OnboardingPlan {
   const keyInEnvironment = keyEnv.user !== 'absent' || keyEnv.inProcess;
   const askForKey = !state.hasStoredKey && !keyInEnvironment;
   // A key that is already in the environment, whoever put it there, is left alone.
-  const shareKey = keyEnv.automatic && !keyInEnvironment;
+  const shareKey = !keyInEnvironment;
   // 'error' is left to Repair, and a foreign override is never touched.
   const enableShim = shim.sdkTarget !== undefined && (shim.state === 'not-installed' || shim.state === 'disabled-pending-restart');
   // Only a file Fast Claude can change safely: not one that already sends Claude Code elsewhere or is not valid JSON.
@@ -93,7 +93,7 @@ export function describeClaudeCodeStep(file: string, signIn: boolean): string {
 }
 
 /** The confirmation text: every change the plan makes, including where the key ends up. */
-export function describeOnboardingPlan(plan: OnboardingPlan, state: OnboardingState): string {
+export function describeOnboardingPlan(plan: OnboardingPlan, state: OnboardingState, platform: NodeJS.Platform = process.platform): string {
   const steps: string[] = [];
   if (plan.askForKey) {
     steps.push("Ask for your Anthropic API key and store it in VS Code's secret storage, for the Fast Claude models in Copilot Chat.");
@@ -109,9 +109,7 @@ export function describeOnboardingPlan(plan: OnboardingPlan, state: OnboardingSt
   if (plan.enableShim) {
     steps.push(
       `Turn on fast mode for VS Code's Claude agent (fast-mode pricing). ` +
-        (state.keyEnv.automatic
-          ? `This sets the user environment variable ${SDK_ROOT_ENV_VAR} for every VS Code installation of your user. `
-          : `You then set the environment variable ${SDK_ROOT_ENV_VAR} yourself (Fast Claude shows the exact step). `) +
+        `This sets the user environment variable ${SDK_ROOT_ENV_VAR} for every VS Code installation of your user. ` +
         '"Fast Claude: Disable Fast Mode for Claude Agent" turns it off again.' +
         (state.sdkVersion ? ` ${describeSdkChoice(state.sdkVersion)}` : ''),
     );
@@ -122,14 +120,7 @@ export function describeOnboardingPlan(plan: OnboardingPlan, state: OnboardingSt
         (plan.claudeCodeSignIn ? ' Claude Code then uses the key instead of a claude.ai sign-in.' : ''),
     );
   }
-  const notes: string[] = [];
-  if (!state.keyEnv.automatic && !state.keyEnv.inProcess && state.keyEnv.user === 'absent') {
-    notes.push(
-      `Fast Claude does not write the environment on this OS: set ${API_KEY_ENV_VAR} in your environment yourself ` +
-        "if VS Code's Claude agent and the Claude Code extension should use the key.",
-    );
-  }
-  if (plan.needsRestart) notes.push('The changes apply after you quit VS Code completely and start it again.');
+  const notes = plan.needsRestart ? [`The changes apply after you ${restartStep(platform)}.`] : [];
   return ['Fast Claude will:', ...steps.map((s) => `• ${s}`), ...notes].join('\n\n');
 }
 
@@ -141,7 +132,5 @@ export function describeShareResult(result: ShareResult): string {
       return `${API_KEY_ENV_VAR} already held this key.`;
     case 'foreign':
       return `${API_KEY_ENV_VAR} already holds another value in your user environment. Fast Claude left it unchanged, so the Claude agent and Claude Code use that one.`;
-    case 'manual':
-      return `Set ${API_KEY_ENV_VAR} in your environment yourself so the Claude agent and Claude Code can use the key.`;
   }
 }

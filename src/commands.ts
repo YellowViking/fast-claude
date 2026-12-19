@@ -18,7 +18,7 @@ import {
   type OnboardingState,
 } from './onboarding';
 import { redactSecrets } from './redact';
-import { API_KEY_ENV_VAR, SDK_ROOT_ENV_VAR, type ApiKeyEnv, type ClaudeAgentShimManager, type ShimStatus } from './shim';
+import { API_KEY_ENV_VAR, SDK_ROOT_ENV_VAR, restartHint, restartStep, type ApiKeyEnv, type ClaudeAgentShimManager, type ShimStatus } from './shim';
 import {
   COST_SOURCE_LABELS,
   describeClaudeCodeFastModels,
@@ -54,7 +54,9 @@ export const COMMANDS = {
 
 export const API_KEY_SECRET = 'fastOpus.anthropicApiKey';
 
-const RESTART_HINT = 'Quit VS Code completely and start it again from the Start menu or taskbar (not from an old terminal).';
+const RESTART_HINT = restartHint();
+/** Quitting VS Code is all it takes on Windows and macOS; on Linux the new environment needs a new login first. */
+const QUIT_APPLIES = process.platform === 'win32' || process.platform === 'darwin';
 const NEW_SESSIONS_HINT = 'This applies to Claude agent sessions started from now on; a chat that is already open keeps its mode until you start a new chat or restart VS Code.';
 
 export interface CommandHost {
@@ -154,7 +156,7 @@ async function clearApiKey(host: CommandHost): Promise<void> {
     await host.claudeCode.setSignIn(false).catch((err) => host.log.warn(`Could not remove Claude Code's sign-in entry: ${describeError(err)}`));
     void vscode.window.showInformationMessage(
       `Fast Claude: stored API key removed, and ${API_KEY_ENV_VAR} removed from your user environment. ` +
-        'VS Code keeps the key in memory until you quit it completely and start it again.',
+        `VS Code keeps the key in memory until you ${restartStep()}.`,
     );
     return;
   }
@@ -187,7 +189,12 @@ async function readOnboardingState(host: CommandHost): Promise<FullState> {
 
 /** The agent host and other extensions read their environment once, so only quitting VS Code applies it. */
 async function offerQuit(message: string, detail: string): Promise<void> {
-  const choice = await vscode.window.showInformationMessage(message, { modal: true, detail: `${detail}\n\n${RESTART_HINT}`.trim() }, 'Quit VS Code');
+  const options = { modal: true, detail: `${detail}\n\n${RESTART_HINT}`.trim() };
+  if (!QUIT_APPLIES) {
+    await vscode.window.showInformationMessage(message, options);
+    return;
+  }
+  const choice = await vscode.window.showInformationMessage(message, options, 'Quit VS Code');
   if (choice === 'Quit VS Code') await vscode.commands.executeCommand('workbench.action.quit');
 }
 
@@ -361,17 +368,14 @@ async function showProblems(prefix: string, status: ShimStatus): Promise<void> {
 }
 
 function enableDetail(): string {
-  const scope =
-    process.platform === 'win32'
-      ? `• It sets the user environment variable ${SDK_ROOT_ENV_VAR}, which applies to every VS Code window and installation (Stable, Insiders) for your Windows user.\n`
-      : `• It prepares the shim; you then set the environment variable ${SDK_ROOT_ENV_VAR} yourself (Fast Claude shows the exact step).\n`;
+  const scope = `• It sets the user environment variable ${SDK_ROOT_ENV_VAR}, which applies to every VS Code window and installation (Stable, Insiders) of your user account.\n`;
   const sdk = describeSdkChoice(claudeAgentSdkVersionSetting());
   return (
     `Fast Claude makes the built-in Claude agent load a thin wrapper around its own Claude Agent SDK that opts into Claude Code's fast mode. ` +
     `Claude Code then sends speed "fast" for Opus 5.5 (fast-mode pricing, $8/$40 per MTok) and falls back to standard speed by itself when fast mode is rate-limited.\n\n` +
     scope +
     (sdk ? `• ${sdk}\n` : '') +
-    `• It takes effect only after you quit VS Code completely and start it again.\n` +
+    `• It takes effect only after you ${restartStep()}.\n` +
     `• It applies to Claude agent sessions that use your own Anthropic API key. Sessions routed through GitHub Copilot are not changed.\n` +
     `• Disabling or uninstalling the extension alone does not switch the shim off; use "Fast Claude: Disable Fast Mode for Claude Agent".\n\n` +
     `You can turn it off any time with "Fast Claude: Disable Fast Mode for Claude Agent".`
@@ -399,10 +403,6 @@ async function enableClaudeAgent(host: CommandHost): Promise<void> {
 
   const status = await setUpShim(host);
 
-  if (!status.platformSupported) {
-    await showProblems('The shim is ready. One manual step is left:', status);
-    return;
-  }
   if (status.state === 'error' || status.problems.length > 0) {
     await showProblems('The shim was set up, but there are problems:', status);
     return;
@@ -418,15 +418,7 @@ async function disableClaudeAgent(host: CommandHost): Promise<void> {
   const status = await host.shim.disable();
   await host.refreshShimStatus();
   host.log.info(`Claude agent shim disabled: state=${status.state}`);
-  const manual = status.problems.filter((p) => p.includes(SDK_ROOT_ENV_VAR));
-  if (manual.length > 0 && !status.platformSupported) {
-    await showProblems('Fast mode for the Claude agent is off for new sessions. One manual step is left:', status);
-    return;
-  }
-  const tail =
-    status.state === 'disabled-pending-restart'
-      ? ' The shim stays loaded (passing everything through) until you quit VS Code completely and start it again.'
-      : '';
+  const tail = status.state === 'disabled-pending-restart' ? ` The shim stays loaded (passing everything through) until you ${restartStep()}.` : '';
   void vscode.window.showInformationMessage(`Fast Claude: fast mode for the Claude agent is off for new sessions.${tail} ${NEW_SESSIONS_HINT}`);
 }
 
@@ -471,7 +463,8 @@ async function repairClaudeAgent(host: CommandHost): Promise<void> {
 async function restartClaudeAgentHost(host: CommandHost): Promise<void> {
   const status = await host.refreshShimStatus();
   if (!(await canRestartAgentHost())) {
-    void vscode.window.showInformationMessage(`Fast Claude: this VS Code cannot restart its agent host alone. ${RESTART_HINT}`);
+    // Nothing in the environment changed here, so quitting VS Code is enough on every OS.
+    void vscode.window.showInformationMessage('Fast Claude: this VS Code cannot restart its agent host alone. Quit VS Code completely and start it again.');
     return;
   }
   const waiting = sdkWaitingForAgentHost(status);
@@ -498,7 +491,7 @@ const CLAUDE_CODE_NEW_SESSIONS_HINT =
 async function enableClaudeCode(host: CommandHost): Promise<void> {
   const [before, keyEnv] = await Promise.all([host.claudeCode.status(), host.keyEnv.status()]);
   const { settings } = before;
-  if (settings.state === 'blocked' || settings.state === 'unreadable' || settings.state === 'unsupported') {
+  if (settings.state === 'blocked' || settings.state === 'unreadable') {
     void vscode.window.showWarningMessage(`Fast Claude cannot add the fast models to Claude Code. ${settings.problem ?? ''}`.trim());
     return;
   }

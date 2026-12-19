@@ -1,7 +1,7 @@
 // Logic of the `vscode:uninstall` hook, kept as a function so it can be tested.
 import { ClaudeCodeSettings } from '../claudeCode/settings';
 import { API_KEY_ENV_VAR, ApiKeyEnv } from './apiKeyEnv';
-import { SDK_ROOT_ENV_VAR, createDefaultUserEnvVar, type UserEnvVar } from './envVar';
+import { SDK_ROOT_ENV_VAR, createDefaultUserEnvVar, restartStep, type UserEnvVar } from './envVar';
 import { samePath } from './fsUtil';
 import { defaultFastOpusHome } from './paths';
 import { clearInstanceFastModes, markDisabled, readShimConfig, shimRootFor, writeShimConfig } from './shimFiles';
@@ -41,7 +41,7 @@ export async function runUninstall(deps: UninstallDeps = {}): Promise<string[]> 
       const current = await envVar.get(SDK_ROOT_ENV_VAR);
       if (current && samePath(current, shimRoot)) {
         await envVar.unset(SDK_ROOT_ENV_VAR);
-        print(`fast-opus: removed user environment variable ${SDK_ROOT_ENV_VAR} (restart VS Code to apply).`);
+        print(`fast-opus: removed user environment variable ${SDK_ROOT_ENV_VAR} (applies after you ${restartStep()}).`);
       } else if (current) {
         print(`fast-opus: ${SDK_ROOT_ENV_VAR} points elsewhere (${current}); left unchanged.`);
       } else {

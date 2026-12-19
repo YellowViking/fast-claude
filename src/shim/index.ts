@@ -3,10 +3,12 @@ export { ClaudeAgentShimManager } from './shimManager';
 export type { ShimState, ShimStatus, ClaudeAgentShimManagerOptions } from './shimManager';
 export {
   SDK_ROOT_ENV_VAR,
-  ManualEnvVarSetupError,
   createDefaultUserEnvVar,
   createWindowsUserEnvVar,
-  createManualUserEnvVar,
+  createMacUserEnvVar,
+  createLinuxUserEnvVar,
+  restartHint,
+  restartStep,
 } from './envVar';
 export type { UserEnvVar } from './envVar';
 export { API_KEY_ENV_VAR, ApiKeyEnv } from './apiKeyEnv';

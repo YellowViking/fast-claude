@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Logger } from '../log';
-import { SDK_ROOT_ENV_VAR, ManualEnvVarSetupError, createDefaultUserEnvVar, type UserEnvVar } from './envVar';
+import { SDK_ROOT_ENV_VAR, createDefaultUserEnvVar, type UserEnvVar } from './envVar';
 import { pathExists, samePath } from './fsUtil';
 import { pidAlive, withDirLock } from './lock';
 import { defaultFastOpusHome } from './paths';
@@ -66,6 +66,7 @@ export type ShimState =
 
 export interface ShimStatus {
   state: ShimState;
+  /** The Claude Agent SDK has a build for this OS and CPU. */
   platformSupported: boolean;
   /** Fast mode as the agent host of this VS Code instance applies it to new sessions. */
   fastMode: boolean;
@@ -264,15 +265,10 @@ export class ClaudeAgentShimManager {
       const extra: string[] = [];
       if (!userValue || !this.isOurs(userValue)) {
         progress?.(`Setting the user environment variable ${SDK_ROOT_ENV_VAR}...`);
-        try {
-          await this.envVar.set(SDK_ROOT_ENV_VAR, this.shimRoot);
-          this.log.info(`[shim] set user env var ${SDK_ROOT_ENV_VAR}=${this.shimRoot}`);
-        } catch (err) {
-          if (!(err instanceof ManualEnvVarSetupError)) throw err;
-          extra.push(err.instructions);
-        }
+        await this.envVar.set(SDK_ROOT_ENV_VAR, this.shimRoot);
+        this.log.info(`[shim] set user env var ${SDK_ROOT_ENV_VAR}=${this.shimRoot}`);
       }
-      return this.computeStatus(extra, source);
+      return this.computeStatus([], source);
     });
   }
 
@@ -292,22 +288,12 @@ export class ClaudeAgentShimManager {
     return this.serialize(async () => {
       // Again, in case an aborted operation rewrote the config while unwinding.
       await this.syncFastMode();
-      const extra: string[] = [];
       const userValue = await this.envVar.get(SDK_ROOT_ENV_VAR);
-      const procValue = this.processEnv[SDK_ROOT_ENV_VAR];
-      // macOS/Linux: the persistent value may be invisible to us (launchctl, a shell profile), so
-      // always hand out the manual removal step while this process still loads our shim.
-      const manualStore = this.envVar.automatic === false;
-      if ((userValue && this.isOurs(userValue)) || (manualStore && procValue && this.isOurs(procValue))) {
-        try {
-          await this.envVar.unset(SDK_ROOT_ENV_VAR);
-          this.log.info(`[shim] removed user env var ${SDK_ROOT_ENV_VAR}`);
-        } catch (err) {
-          if (!(err instanceof ManualEnvVarSetupError)) throw err;
-          extra.push(err.instructions);
-        }
+      if (userValue && this.isOurs(userValue)) {
+        await this.envVar.unset(SDK_ROOT_ENV_VAR);
+        this.log.info(`[shim] removed user env var ${SDK_ROOT_ENV_VAR}`);
       }
-      return this.computeStatus(extra);
+      return this.computeStatus([]);
     });
   }
 
@@ -775,9 +761,7 @@ export class ClaudeAgentShimManager {
     } else if (envError) {
       state = 'error';
     } else if (procValue) {
-      // Without an automatic setter (macOS, Linux) the persistent value may not be visible to us
-      // (a shell profile, or launchctl failing), so a process that has it counts as active.
-      state = userValue || this.envVar.automatic === false ? 'active' : 'disabled-pending-restart';
+      state = userValue ? 'active' : 'disabled-pending-restart';
     } else {
       state = userValue ? 'pending-restart' : 'not-installed';
     }
@@ -800,7 +784,7 @@ export class ClaudeAgentShimManager {
     const lastActivity = await readLastShimActivity(this.shimRoot, loaded?.pid);
     return {
       state,
-      platformSupported: this.target !== undefined && this.envVar.automatic !== false,
+      platformSupported: this.target !== undefined,
       fastMode,
       ...(expectedSdkVersion ? { expectedSdkVersion } : {}),
       ...(record?.sdkVersion ? { shimSdkVersion: record.sdkVersion } : {}),

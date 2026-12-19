@@ -1,5 +1,5 @@
 // Local pass-through proxy for the Anthropic API that gives Fast Claude's Claude Code picker rows
-// fast mode (the Windows port of mac-proxy/proxy.mjs). Claude Code sends a row id such as
+// fast mode, on every OS (it started as a port of mac-proxy/proxy.mjs). Claude Code sends a row id such as
 // "fast-claude-fable-5-2" unchanged and without `speed`; the proxy sends the real model with
 // speed "fast". Everything else passes through untouched, and the proxy holds no credential of
 // its own. No `vscode` import.
@@ -11,7 +11,7 @@ import { cooldownMs, parseRetryAfterMs } from '../provider/fastState';
 import { errorCode } from '../shim/fsUtil';
 import { resolveFastModel } from './rows';
 
-/** The same port as the Mac proxy. */
+/** The same port as the older mac-proxy setup; when that one still runs, the next port is used. */
 export const DEFAULT_PROXY_PORT = 8788;
 /** Tried in this order when the settings file does not name a port yet. */
 export const PROXY_PORTS: readonly number[] = Array.from({ length: 10 }, (_, i) => DEFAULT_PROXY_PORT + i);

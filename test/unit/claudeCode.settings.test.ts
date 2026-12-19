@@ -1,6 +1,7 @@
 // Fast Claude's entries in Claude Code's settings file, and the proxy that goes with them. Every
 // file is in a temp directory: no test reads or writes the real ~/.claude.
 import assert from 'node:assert/strict';
+import { exec } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -10,12 +11,13 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { ClaudeCodeFastModels } from '../../src/claudeCode/fastModels';
 import { FastProxy, isFastClaudeProxy } from '../../src/claudeCode/proxy';
 import { FAST_ROWS } from '../../src/claudeCode/rows';
-import { API_KEY_HELPER, ClaudeCodeSettings, ClaudeCodeSettingsError, defaultClaudeSettingsFile } from '../../src/claudeCode/settings';
+import { ClaudeCodeSettings, ClaudeCodeSettingsError, apiKeyHelperFor, defaultClaudeSettingsFile } from '../../src/claudeCode/settings';
 import { createMemoryLogger } from '../../src/log';
 import { describeClaudeCodeFastModels, describeClaudeCodeSignIn, describeProxyRequest } from '../../src/statusText';
 import { runUninstall } from '../../src/shim/uninstallCore';
 
 const PROXY = 'http://127.0.0.1:8788';
+const API_KEY_HELPER = apiKeyHelperFor('win32');
 const ROW_IDS = FAST_ROWS.map((r) => r.model);
 
 let tmp = '';
@@ -69,6 +71,31 @@ describe("Claude Code's settings file", () => {
     assert.doesNotMatch(text, /sk-ant-/);
     // A bare `echo %VAR%` would print the literal text "%ANTHROPIC_API_KEY%" as the key.
     assert.match(API_KEY_HELPER, /^cmd \/c if defined ANTHROPIC_API_KEY echo %ANTHROPIC_API_KEY%$/);
+    for (const platform of ['darwin', 'linux'] as const) {
+      assert.equal(apiKeyHelperFor(platform), `if [ -n "$ANTHROPIC_API_KEY" ]; then printf '%s\\n' "$ANTHROPIC_API_KEY"; fi`);
+    }
+  });
+
+  it('the sign-in entry of this OS, run through the system shell as Claude Code runs it, prints exactly the key', async () => {
+    // exec() uses cmd on Windows and /bin/sh elsewhere, like Claude Code does for apiKeyHelper.
+    const base = Object.fromEntries(['PATH', 'Path', 'SystemRoot', 'ComSpec'].flatMap((k) => (process.env[k] ? [[k, process.env[k]]] : [])));
+    const run = (env: Record<string, string>): Promise<string> =>
+      new Promise((resolve, reject) => {
+        exec(apiKeyHelperFor(), { env: { ...base, ...env }, windowsHide: true, timeout: 30_000 }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+      });
+    assert.equal((await run({ ANTHROPIC_API_KEY: 'sk-ant-test-helper' })).trim(), 'sk-ant-test-helper');
+    assert.equal(await run({}), '', 'no output and no failure when the variable is unset');
+  });
+
+  it('writes the sign-in entry for the shell of the OS and recognizes it as its own', async () => {
+    for (const platform of ['win32', 'darwin', 'linux'] as const) {
+      const m = manager({ platform, home: path.join(tmp, `home-${platform}`), file: path.join(tmp, platform, 'settings.json') });
+      const status = await m.apply({ proxyUrl: PROXY, signIn: true });
+      assert.deepEqual([status.state, status.rows, status.signIn], ['on', 4, 'helper'], platform);
+      assert.equal((await read(status.file)).apiKeyHelper, apiKeyHelperFor(platform), platform);
+      assert.equal(await m.remove(), true);
+      assert.equal(await exists(status.file), false, platform);
+    }
   });
 
   it('keeps everything the user has in the file and restores it exactly', async () => {
@@ -180,7 +207,7 @@ describe("Claude Code's settings file", () => {
     assert.equal(await m.remove(), true);
   });
 
-  it('moves its entries when the settings file location changes, and is Windows only', async () => {
+  it('moves its entries when the settings file location changes', async () => {
     await manager().apply({ proxyUrl: PROXY, signIn: true });
     const other = path.join(tmp, 'other', 'settings.json');
     const moved = manager({ file: other });
@@ -188,9 +215,6 @@ describe("Claude Code's settings file", () => {
     assert.equal(await exists(file), false);
     assert.equal((await read(other)).env.ANTHROPIC_BASE_URL, PROXY);
 
-    const mac = manager({ platform: 'darwin', home: path.join(tmp, 'mac-home') });
-    assert.equal((await mac.status()).state, 'unsupported');
-    await assert.rejects(mac.apply({ proxyUrl: PROXY, signIn: true }), rejectsWith('unsupported'));
 
     assert.equal(defaultClaudeSettingsFile({}, path.join('C:', 'Users', 'me')), path.join('C:', 'Users', 'me', '.claude', 'settings.json'));
     assert.equal(defaultClaudeSettingsFile({ CLAUDE_CONFIG_DIR: path.join(tmp, 'cfg') }, 'unused'), path.join(tmp, 'cfg', 'settings.json'));
@@ -321,10 +345,13 @@ describe('Claude Code fast models (settings file plus proxy)', () => {
   });
 
   it('words the sign-in and last-request rows', () => {
-    assert.match(describeClaudeCodeSignIn('helper', { user: 'owned', inProcess: true, automatic: true }), /^Signs in with ANTHROPIC_API_KEY from the environment\.$/);
-    assert.match(describeClaudeCodeSignIn('helper', { user: 'owned', inProcess: false, automatic: true }), /Quit VS Code completely/);
-    assert.match(describeClaudeCodeSignIn('helper', { user: 'absent', inProcess: false, automatic: true }), /not in your user environment/);
-    assert.match(describeClaudeCodeSignIn('other', { user: 'absent', inProcess: false, automatic: true }), /left alone/);
+    assert.match(describeClaudeCodeSignIn('helper', { user: 'owned', inProcess: true }), /^Signs in with ANTHROPIC_API_KEY from the environment\.$/);
+    for (const platform of ['win32', 'darwin'] as const) {
+      assert.match(describeClaudeCodeSignIn('helper', { user: 'owned', inProcess: false }, platform), /Quit VS Code completely and start it again to load the key/);
+    }
+    assert.match(describeClaudeCodeSignIn('helper', { user: 'owned', inProcess: false }, 'linux'), /Log out and back in and start VS Code again to load the key/);
+    assert.match(describeClaudeCodeSignIn('helper', { user: 'absent', inProcess: false }), /not in your user environment/);
+    assert.match(describeClaudeCodeSignIn('other', { user: 'absent', inProcess: false }), /left alone/);
     assert.equal(describeProxyRequest(undefined), undefined);
     assert.match(describeProxyRequest({ at: 0, model: 'claude-fable-5-2', speed: 'standard (fallback)', status: 200 }) ?? '', /claude-fable-5-2, speed standard \(fallback\), HTTP 200$/);
   });

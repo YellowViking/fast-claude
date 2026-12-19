@@ -4,7 +4,13 @@ import type { ClaudeCodeStatus } from './claudeCode/fastModels';
 import type { ProxyRequestInfo } from './claudeCode/proxy';
 import type { CostBucket, CostSource, CostSummary, SourceCost } from './costTracker';
 import { API_MODEL, type LastRequestInfo, type SpeedState } from './provider/types';
-import type { ApiKeyEnvStatus, ShimStatus } from './shim';
+import { restartStep, type ApiKeyEnvStatus, type ShimStatus } from './shim';
+
+/** "Quit VS Code completely and start it again" (Linux: after a new login), to start a sentence. */
+function restartNow(platform: NodeJS.Platform): string {
+  const step = restartStep(platform);
+  return step.charAt(0).toUpperCase() + step.slice(1);
+}
 
 function clock(ms: number): string {
   return new Date(ms).toLocaleTimeString();
@@ -70,20 +76,19 @@ export function describeSourceCost(s: SourceCost): string {
   return `today ${formatUsd(s.today.usd)}, this month ${formatUsd(s.month.usd)}, total ${formatUsd(s.total.usd)} (${requests})`;
 }
 
-export function describeShimState(status: ShimStatus): string {
+export function describeShimState(status: ShimStatus, platform: NodeJS.Platform = process.platform): string {
   switch (status.state) {
     case 'not-installed':
       return status.platformSupported ? 'Off (run "Fast Claude: Enable Fast Mode for Claude Agent")' : 'Off';
     case 'pending-restart':
-      return 'Set up. Quit VS Code completely and start it again to load it.';
+      return `Set up. ${restartNow(platform)} to load it.`;
     case 'active':
       return status.fastMode
         ? 'Active, fast mode on for new sessions'
         : 'Active, fast mode off for new sessions (setting fastOpus.claudeAgent.fastMode)';
     case 'disabled-pending-restart':
-      return status.fastMode
-        ? 'Disabled. The shim stays loaded until VS Code restarts.'
-        : 'Disabled (fast mode already off). The shim stays loaded until VS Code restarts.';
+      // On Linux the variable stays in the login session, so a VS Code restart alone does not drop it.
+      return `Disabled${status.fastMode ? '' : ' (fast mode already off)'}. The shim stays loaded until you ${restartStep(platform)}.`;
     case 'foreign-override':
       return 'Not used: VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT points at another SDK (left alone)';
     case 'error':
@@ -116,8 +121,8 @@ export function sdkWaitingForAgentHost(status: ShimStatus): string | undefined {
 }
 
 /** Whether VS Code's Claude agent and Claude Code's sign-in entry have a key in their environment. */
-export function describeKeyEnv(status: ApiKeyEnvStatus): string {
-  const restart = status.inProcess ? '' : ' Quit VS Code completely and start it again to load it.';
+export function describeKeyEnv(status: ApiKeyEnvStatus, platform: NodeJS.Platform = process.platform): string {
+  const restart = status.inProcess ? '' : ` ${restartNow(platform)} to load it.`;
   switch (status.user) {
     case 'owned':
       return `ANTHROPIC_API_KEY set by Fast Claude in your user environment.${restart}`;
@@ -134,8 +139,6 @@ export function describeKeyEnv(status: ApiKeyEnvStatus): string {
 export function describeClaudeCodeFastModels(status: ClaudeCodeStatus): string {
   const { settings, proxy } = status;
   switch (settings.state) {
-    case 'unsupported':
-      return 'Not offered on this OS (macOS: see mac-proxy/)';
     case 'unreadable':
     case 'blocked':
       return `Not added: ${settings.problem ?? 'the settings file cannot be changed'}`;
@@ -155,12 +158,16 @@ export function describeClaudeCodeFastModels(status: ClaudeCodeStatus): string {
 }
 
 /** How Claude Code gets its credential, as far as the settings file says. */
-export function describeClaudeCodeSignIn(signIn: ClaudeCodeStatus['settings']['signIn'], keyEnv: ApiKeyEnvStatus): string {
+export function describeClaudeCodeSignIn(
+  signIn: ClaudeCodeStatus['settings']['signIn'],
+  keyEnv: ApiKeyEnvStatus,
+  platform: NodeJS.Platform = process.platform,
+): string {
   switch (signIn) {
     case 'helper':
       return keyEnv.user === 'absent'
         ? 'The sign-in entry is in place, but ANTHROPIC_API_KEY is not in your user environment ("Fast Claude: Set Up" adds it)'
-        : `Signs in with ANTHROPIC_API_KEY from the environment.${keyEnv.inProcess ? '' : ' Quit VS Code completely and start it again to load the key.'}`;
+        : `Signs in with ANTHROPIC_API_KEY from the environment.${keyEnv.inProcess ? '' : ` ${restartNow(platform)} to load the key.`}`;
     case 'other':
       return 'Uses the apiKeyHelper that was already in the settings file (left alone)';
     case 'none':

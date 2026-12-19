@@ -3,10 +3,10 @@
 // after installation). A claim lets exactly one of them tell the user.
 //
 // A claim is a file created with the exclusive flag, which is atomic on every platform.
-import { randomUUID } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import * as path from 'node:path';
 import { errorCode } from './fsUtil';
+import { withDirLock } from './lock';
 
 const CLAIMS_DIR = 'claims';
 /** Claims nobody released (a VS Code that was closed meanwhile) are deleted after this long. */
@@ -23,28 +23,37 @@ function claimPath(home: string, name: string): string {
 export async function claimOnce(home: string, name: string, o: { ttlMs?: number } = {}): Promise<boolean> {
   const file = claimPath(home, name);
   await fsp.mkdir(path.dirname(file), { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const create = async (): Promise<boolean> => {
     try {
       await fsp.writeFile(file, `${JSON.stringify({ pid: process.pid, at: new Date().toISOString() })}\n`, { flag: 'wx' });
-      void prune(path.dirname(file));
       return true;
     } catch (err) {
       if (errorCode(err) !== 'EEXIST') throw err;
+      return false;
     }
-    if (o.ttlMs === undefined) return false;
+  };
+  const expired = async (ttlMs: number): Promise<boolean> => {
     const st = await fsp.stat(file).catch(() => undefined);
-    if (st && Date.now() - st.mtimeMs <= o.ttlMs) return false;
-    if (st) {
-      // Expired. Rename first: of several windows that see it expired, one rename succeeds, and the
-      // exclusive create above then picks one winner.
-      const aside = `${file}.${randomUUID()}`;
-      await fsp.rename(file, aside).then(
-        () => fsp.rm(aside, { force: true }),
-        () => undefined,
-      );
-    }
+    return !st || Date.now() - st.mtimeMs > ttlMs;
+  };
+
+  if (await create()) {
+    void prune(path.dirname(file));
+    return true;
   }
-  return false;
+  const ttlMs = o.ttlMs;
+  if (ttlMs === undefined || !(await expired(ttlMs))) return false;
+  // Expired. Several windows can see that at once, so the claim is replaced under a lock and the
+  // age is read again inside it: a window that waited finds the fresh claim of the one before it.
+  return withDirLock(
+    path.join(home, `${CLAIMS_DIR}.lock`),
+    async () => {
+      if (!(await expired(ttlMs))) return false;
+      await fsp.rm(file, { force: true });
+      return create();
+    },
+    { pollMs: 10, heartbeatMs: 2_000, staleMs: 30_000 },
+  );
 }
 
 /** Lets `name` be claimed again. */

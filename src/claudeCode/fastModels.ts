@@ -47,7 +47,7 @@ export class ClaudeCodeFastModels {
    */
   async enable(signIn: boolean): Promise<ClaudeCodeStatus> {
     const before = await this.o.settings.status();
-    if (before.state === 'blocked' || before.state === 'unreadable' || before.state === 'unsupported') {
+    if (before.state === 'blocked' || before.state === 'unreadable') {
       throw new ClaudeCodeSettingsError(before.state, before.problem ?? `${before.file} cannot be changed.`);
     }
     const recorded = before.proxyUrl === undefined ? undefined : portOf(before.proxyUrl);

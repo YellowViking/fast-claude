@@ -1,21 +1,29 @@
 # Fast Claude
 
-Fast Claude is a VS Code extension that brings **Claude Opus 5.5 fast mode** (`speed: "fast"`, up to about 2.5x faster output) to GitHub Copilot Chat, to VS Code's built-in Claude agent and to Claude Code. In Copilot Chat it adds a **Claude Opus 5.5 (Fast)** model that calls the Anthropic Messages API directly with your own API key. For the Claude agent, an opt-in shim makes the agent's Claude Agent SDK turn on Claude Code's own fast mode. Claude Code then decides per model whether to send `speed: "fast"` and handles fast-mode rate limits itself. For Claude Code, on Windows, it adds four fast models to the model picker and runs a small local proxy inside VS Code that sends them with `speed: "fast"`. For how it works, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Fast Claude is a VS Code extension that brings **Claude Opus 5.5 fast mode** (`speed: "fast"`, up to about 2.5x faster output) to GitHub Copilot Chat, to VS Code's built-in Claude agent and to Claude Code. In Copilot Chat it adds a **Claude Opus 5.5 (Fast)** model that calls the Anthropic Messages API directly with your own API key. For the Claude agent, an opt-in shim makes the agent's Claude Agent SDK turn on Claude Code's own fast mode. Claude Code then decides per model whether to send `speed: "fast"` and handles fast-mode rate limits itself. For Claude Code it adds four fast models to the model picker and runs a small local proxy inside VS Code that sends them with `speed: "fast"`. For how it works, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Where | How |
 | --- | --- |
 | **GitHub Copilot Chat** (and any extension that uses `vscode.lm`) | A **Claude Opus 5.5 (Fast)** model that calls the Anthropic Messages API with your API key. |
 | **VS Code's built-in Claude agent** | An opt-in shim around the agent's Claude Agent SDK that turns on Claude Code's own fast mode. |
-| **Claude Code** (extension and command line, Windows) | Four fast models in Claude Code's model picker: Opus 5.5 and Fable 5.2, each with the regular and with a 1M context window. A local proxy inside VS Code sends them with `speed: "fast"`. |
+| **Claude Code** (extension and command line) | Four fast models in Claude Code's model picker: Opus 5.5 and Fable 5.2, each with the regular and with a 1M context window. A local proxy inside VS Code sends them with `speed: "fast"`. |
 
 ## Platforms
 
-| Platform | What to use | Models with fast mode |
-| --- | --- | --- |
-| **Windows** | This extension: the Copilot Chat model, automatic setup of the Claude agent shim, and the fast models for Claude Code. | Claude Opus 5.5; in Claude Code also Claude Fable 5.2 |
-| **macOS** | The proxy setup in [mac-proxy/](mac-proxy/README.md): a small local proxy plus picker rows. It needs no extension and also covers the Claude Code extension and CLI. The extension's Copilot Chat model works on macOS too; its Claude agent shim needs one manual step there (see [Limits](#limits)). | Claude Opus 5.5, Claude Fable 5.2 |
+The extension is the same code on Windows, macOS and Linux, and does the same on each: the Copilot Chat model, **Set Up**, the Claude agent shim with its SDK updates, and the fast models for Claude Code. Three things have to differ, because the operating systems do:
 
-The two paths are independent. The rest of this README describes the extension; the Mac proxy has its own [README](mac-proxy/README.md).
+| | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| **Where a user environment variable is kept** | `HKCU\Environment` | `launchctl setenv` for the current login, and a LaunchAgent of Fast Claude's own (`~/Library/LaunchAgents/local.fast-opus.env.plist`) that sets it again at every login | `~/.config/environment.d/fast-opus.conf` |
+| **When a change to it applies** | Quit VS Code and start it again | Quit VS Code (Cmd+Q) and start it again | Log out and back in, then start VS Code |
+| **Claude Code's sign-in entry** (`apiKeyHelper`) | a `cmd` command line | a `/bin/sh` command line | a `/bin/sh` command line |
+| **Fast Claude's data folder** | `%LOCALAPPDATA%\fast-opus` | `~/.local/share/fast-opus` | `~/.local/share/fast-opus` (`$XDG_DATA_HOME/fast-opus`) |
+
+This README writes the data folder as `%LOCALAPPDATA%\fast-opus`; read it as the folder of your OS.
+
+**Tested on Windows.** The macOS and Linux parts are covered by unit tests that run on Windows with a stand-in for `launchctl`; they have not been run on a Mac or a Linux desktop yet. See [Limits](#limits) for what that leaves open.
+
+The older Mac setup in [mac-proxy/](mac-proxy/README.md) (a proxy as a launchd job, with scripts around it) is still in the repo and still works without the extension. Use one or the other: its README says how to switch.
 
 Fast mode is billed by Anthropic at **$8 / $40 per million input / output tokens**, twice the standard Opus 5.5 price ($4 / $20). Fable 5.2 in fast mode costs $16 / $80.
 
@@ -23,7 +31,7 @@ Fast mode is billed by Anthropic at **$8 / $40 per million input / output tokens
 
 - **VS Code 1.150 or later.**
 - **An Anthropic API key whose organization has fast-mode access.** Fast mode is a separate entitlement; without it, requests fall back to standard speed (see [Copilot Chat](#copilot-chat)).
-- **Windows** for the automatic Claude agent setup and for the Claude Code fast models. On macOS and Linux the Copilot model works the same way, but the Claude agent setup needs one manual step (see [Limits](#limits)), and Claude Code is covered by [mac-proxy/](mac-proxy/README.md) on macOS.
+- **Windows, macOS or Linux** (see [Platforms](#platforms)), on a CPU the Claude Agent SDK has a build for (x64 or arm64).
 
 ## Install
 
@@ -54,16 +62,15 @@ Then reload VS Code and run **Fast Claude: Set Up** (see [Set up in one step](#s
 1. **API key.** Asks for your Anthropic API key and stores it in VS Code's secret storage, for the Fast Claude models in Copilot Chat.
 2. **Key for the Claude agent and Claude Code.** Sets the **user** environment variable `ANTHROPIC_API_KEY` to that key. VS Code's built-in Claude agent lists its Claude models only when it finds an Anthropic credential of its own. Claude Code reads the variable through the sign-in entry of step 4; the variable alone does not sign the Claude Code extension in. Neither can read VS Code's secret storage.
 3. **Fast mode for the Claude agent.** The same as [Enable Fast Mode for Claude Agent](#turn-it-on), including the [newest Claude Agent SDK](#the-claude-agent-sdk-is-kept-up-to-date) from npm.
-4. **Fast models for Claude Code** (Windows). The same as [Add Fast Models to Claude Code](#claude-code): four picker rows, the address of the local proxy and a sign-in entry in Claude Code's settings file.
-5. Offers to quit VS Code. Start it again from the Start menu or taskbar: the agent host and other extensions read the environment only when VS Code starts.
+4. **Fast models for Claude Code.** The same as [Add Fast Models to Claude Code](#claude-code): four picker rows, the address of the local proxy and a sign-in entry in Claude Code's settings file.
+5. Offers to quit VS Code. Start it again from the Start menu or taskbar (macOS: the Dock or Finder): the agent host and other extensions read the environment only when VS Code starts. On Linux the new environment needs a new login first, so Set Up says so instead of offering to quit.
 
 What step 2 means for the key:
 
-- The variable is stored unencrypted in your user profile (`HKCU\Environment`). Every program you run can read it and bill requests to the key. Skip **Set Up** and use the separate commands if you do not want that.
+- The variable is stored unencrypted in your user profile (see [Platforms](#platforms) for where; on macOS and Linux the file is readable by your user only). Every program you run can read it and bill requests to the key. On macOS `launchctl` takes the value as an argument, so for a moment during Set Up and at each login other accounts on the same Mac can see it in the process list. Skip **Set Up** and use the separate commands if you do not want that.
 - With the sign-in entry of step 4, Claude Code uses the key instead of a claude.ai sign-in, in the Claude Code extension and on the command line.
 - A value that is already there is never replaced: Fast Claude leaves an `ANTHROPIC_API_KEY` it did not set alone, and reports it.
 - **Set Anthropic API Key** updates the variable when Fast Claude set it. **Clear Anthropic API Key** and uninstalling remove it, but only while it still holds the key Fast Claude put there.
-- On macOS and Linux Fast Claude does not write the environment. **Set Up** stores the key and prepares the shim; set `ANTHROPIC_API_KEY` yourself.
 
 ## Copilot Chat
 
@@ -107,7 +114,7 @@ VS Code runs its Claude agent in a separate *agent host* process. That process l
    - fetch the newest Claude Agent SDK release from npm as well, unless `fastOpus.claudeAgent.sdkVersion` says otherwise (see [The Claude Agent SDK is kept up to date](#the-claude-agent-sdk-is-kept-up-to-date)).
    - generate the shim in `%LOCALAPPDATA%\fast-opus\claude-sdk-shim`.
    - set the **user** environment variable `VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT` to the shim folder.
-2. **Quit VS Code completely and start it again from the Start menu or taskbar** (not from a terminal opened before the change, which still has the old environment).
+2. **Quit VS Code completely and start it again from the Start menu or taskbar** (macOS: Cmd+Q, then the Dock or Finder; Linux: log out and back in first). Do not start it from a terminal opened before the change, which still has the old environment.
 3. Run **Fast Claude: Show Status**. The Claude agent row should read *Active, fast mode on for new sessions*. After your first agent request it also shows the last call the shim saw.
 
 The shim reads `fast-opus-shim.json` whenever a Claude agent session starts. **`fastOpus.claudeAgent.fastMode`** (or *Pause/Resume* in the status view) therefore switches fast mode off or on without a restart, **for sessions started afterwards**. A chat that is already open keeps the mode it started with until you start a new chat or restart VS Code.
@@ -156,7 +163,7 @@ What to know:
 - VS Code windows coordinate through locks in `%LOCALAPPDATA%\fast-opus`, so several windows starting at once download an SDK version only once and never replace each other's files. A damaged copy is moved aside before the new one is moved in.
 - Older store copies are cleaned up. Fast Claude keeps the versions in use: the one VS Code ships, the newer one from npm, the previous one, any version a running agent host has loaded, and any version another VS Code registered in the last 60 days.
 - **Fast Claude: Repair Claude Agent Shim** re-verifies the stored SDK (completion marker, `sdk.mjs` and the `claude` binary), replaces a damaged copy, asks npm for the newest release at once and regenerates the shim. It keeps `fastOpus.claudeAgent.fastMode` as set. It only runs while the shim is enabled.
-- **Fast Claude: Disable Fast Mode for Claude Agent** turns fast mode off for new sessions right away (it also cancels a setup or SDK download in progress) and removes the environment variable. It removes the variable only if it still points at the Fast Claude shim. The shim stays loaded in pass-through mode until you restart VS Code.
+- **Fast Claude: Disable Fast Mode for Claude Agent** turns fast mode off for new sessions right away (it also cancels a setup or SDK download in progress) and removes the environment variable. It removes the variable only if it still points at the Fast Claude shim. The shim stays loaded in pass-through mode until you restart VS Code (Linux: until you log out).
 - **Disabling the extension is not enough.** A disabled (but still installed) extension runs no code, so the environment variable and the shim stay in place with fast mode as last set, and the SDK version is no longer updated. Run **Disable** first, or uninstall (see below).
 
 ### Several windows and several VS Code instances
@@ -165,7 +172,7 @@ Every VS Code window runs its own copy of Fast Claude, but all windows of one VS
 
 - **One window does the work.** A changed setting and a lookup that is due reach every window. One of them fetches the SDK and regenerates the shim; the others find it done. The window you are in shows the progress of a setting change, and the result and the **Restart Agent Host** prompt appear once, not in every window.
 - **Other windows follow.** Enable, Disable, pause and resume in one window show in the status of the other windows within about 10 seconds.
-- **Disable is for all of them and it stays.** It turns fast mode off for every window and every VS Code of your Windows user, also when another window is in the middle of an update, and nothing turns it back on until you run **Enable** or **Set Up** again.
+- **Disable is for all of them and it stays.** It turns fast mode off for every window and every VS Code of your user account, also when another window is in the middle of an update, and nothing turns it back on until you run **Enable** or **Set Up** again.
 - **Each VS Code instance keeps its own SDK version and its own pause state.** Two instances with different `fastOpus.claudeAgent.sdkVersion` or `fastOpus.claudeAgent.fastMode` settings do not overwrite each other.
 - **A running agent host keeps the SDK it started with** until it is restarted or that VS Code quits. Restarting it affects every window of that VS Code, and no other VS Code instance. The store cleanup never removes a copy a running agent host has loaded, and the status view says when the loaded version differs from the one registered for the next start.
 - **Settings files and the key variable** (`~/.claude/settings.json`, `ANTHROPIC_API_KEY`) are changed by one window at a time.
@@ -173,17 +180,19 @@ Every VS Code window runs its own copy of Fast Claude, but all windows of one VS
 ### Limits
 
 - **Native sessions only.** The agent host routes a session either through GitHub Copilot (*proxy* mode) or through your own Anthropic account (*native* mode). Fast mode needs Claude Code's first-party Anthropic provider, which only native sessions use. It was tested with an API key (`ANTHROPIC_API_KEY`). Sessions signed in with a claude.ai subscription were not tested, and Claude Code may gate fast mode differently for them. The shim recognizes Copilot-routed sessions (VS Code passes the Copilot proxy's address and token in their settings) and passes them through unchanged. This was verified with the real SDK and CLI. The status view then reports the last call as *routed through GitHub Copilot*.
-- **The environment variable is user-global.** It applies to every VS Code window and installation started by your Windows user, including VS Code Insiders. Each VS Code instance (an installation together with its user data folder) that runs Fast Claude registers its own SDK version, and the shim loads the right one for the instance that starts it. A VS Code without Fast Claude loads a verified copy of its own SDK version if one exists, never a newer version another instance chose, and otherwise the version of the instance that last updated the shim. Its fast mode follows the value the instances with Fast Claude last set.
+- **The environment variable is user-global.** It applies to every VS Code window and installation started by your user account, including VS Code Insiders. Each VS Code instance (an installation together with its user data folder) that runs Fast Claude registers its own SDK version, and the shim loads the right one for the instance that starts it. A VS Code without Fast Claude loads a verified copy of its own SDK version if one exists, never a newer version another instance chose, and otherwise the version of the instance that last updated the shim. Its fast mode follows the value the instances with Fast Claude last set.
 - **A full restart is required** to start or stop loading the shim. A window reload is not enough. Once the shim is loaded, a new SDK version needs only a restart of the agent host.
 - **Developer overrides are respected.** If `VSCODE_AGENT_HOST_CLAUDE_SDK_ROOT` already points somewhere else, Fast Claude refuses to replace it and reports it in the status view.
-- **macOS and Linux.** No environment variable is set automatically. Enable prepares the shim and shows the exact `launchctl setenv` (macOS) or `~/.config/environment.d/fast-opus.conf` (Linux) step to do yourself. After a restart, a VS Code that has the variable counts as *Active*, also when Fast Claude cannot see where you set it (for example a shell profile). Disable then shows the matching removal step.
+- **macOS.** The variable reaches programs started by launchd: VS Code from the Dock, Finder or Spotlight. A VS Code started from a terminal gets that terminal's environment instead. The LaunchAgent that sets the variable again at login is a login item (*System Settings > General > Login Items*, where macOS names such an item after its program, **Fast Claude Environment**); switching it off there stops the shim from loading after the next login. A VS Code that macOS reopens at login can start before the LaunchAgent has run; the status then asks for one more restart of VS Code. The older [mac-proxy/](mac-proxy/README.md) setup sets the same variable to its own SDK folder; Fast Claude treats that as a developer override and leaves it alone until you remove that setup.
+- **Linux.** The variable is in `environment.d`, which the systemd user session reads at login, so it applies after you log out and back in, to programs started from the desktop. A session that does not use systemd does not read it; export the variable in your login profile there. If you exported it yourself, run **Enable** once anyway so Fast Claude records it; until then the status reads *Disabled*.
+- **macOS and Linux are untested on real machines.** The code for them runs through the same unit tests as the Windows code, with a stand-in for `launchctl` and temp folders, on Windows. What is not verified: that the LaunchAgent is loaded at login, and that a VS Code started from the Dock hands the variable to its agent host. The older Mac setup relies on the same mechanism.
 - **The shim replaces VS Code's own SDK download and integrity check.** Fast Claude checks the same SHA-256, but it now owns the job of keeping the SDK current. A version from npm (`fastOpus.claudeAgent.sdkVersion`) is checked against the npm registry's sha512 values instead; that is the trust `npm install` gives, not Microsoft's pin.
 - **The shim only affects VS Code's built-in Claude agent.** For the Claude Code extension and command line, see [Claude Code](#claude-code).
 - **The Claude agent needs its own credential.** Without one it offers no Claude models of your own account, with or without the shim. **Fast Claude: Set Up** provides the key through `ANTHROPIC_API_KEY`.
 
 ## Claude Code
 
-This part is for Windows. It is a port of the Mac setup in [mac-proxy/](mac-proxy/README.md); on macOS use that.
+This works the same on Windows, macOS and Linux. It started as a port of the Mac setup in [mac-proxy/](mac-proxy/README.md), which it can replace: the proxy runs inside VS Code instead of as a launchd job.
 
 Claude Code's model picker can list extra models, but Claude Code sends the id of such a row as it is, and without `speed`. **Fast Claude: Add Fast Models to Claude Code** (also a step of **Set Up**) therefore does two things, after a confirmation that lists them.
 
@@ -200,7 +209,7 @@ Claude Code's model picker can list extra models, but Claude Code sends the id o
 
   The context windows are what Claude Code 2.1.352 uses for these ids.
 - `env.ANTHROPIC_BASE_URL`, set to the local proxy (`http://127.0.0.1:8788`).
-- `apiKeyHelper`, a command that prints `ANTHROPIC_API_KEY` from the environment. With it Claude Code signs in with the key from **Set Up**. The key itself is not written to the file. The entry is added only when the variable is in your user environment.
+- `apiKeyHelper`, a command line for the shell of your OS (`cmd`, or `/bin/sh` on macOS and Linux) that prints `ANTHROPIC_API_KEY` from the environment. With it Claude Code signs in with the key from **Set Up**. The key itself is not written to the file. The entry is added only when the variable is in your user environment.
 
 **It runs a proxy on `127.0.0.1` inside VS Code** (in the extension host, so nothing extra is installed):
 
@@ -208,7 +217,7 @@ Claude Code's model picker can list extra models, but Claude Code sends the id o
 - A request for one of the four rows goes out with the real model and `speed: "fast"`. On other endpoints, such as token counting, only the model is replaced. Every other request is forwarded byte for byte, so the built-in rows behave as before, at standard speed.
 - When a fast request is rate-limited (429) or overloaded (529), the proxy retries it once at standard speed, and keeps the rows at standard speed for the time the API asks for (`retry-after`, default 60 s, at most 15 min).
 - Each request for a fast row is one line in the *Fast Claude* log: method, path, model, speed and status. No content and no keys.
-- If another program uses port 8788, the next free port up to 8797 is used and written to the settings file.
+- If another program uses port 8788 (the launchd proxy of the older Mac setup does), the next free port up to 8797 is used and written to the settings file.
 - One VS Code window serves the port, for every window and every VS Code instance. When that window closes, another window takes over within about 10 seconds. When another program holds the port, one window reports it, not each of them.
 
 Start a new Claude Code session to see the rows (run *Developer: Reload Window* if the picker still shows the old list). **Show Status** has a *Claude Code* section with the state of the rows and the proxy, the sign-in, and the last fast request this window served.
@@ -291,7 +300,7 @@ const { copilot, claudeAgent } = await api.getStatus();
 ## Uninstall
 
 1. Run **Fast Claude: Disable Fast Mode for Claude Agent** and **Fast Claude: Remove Fast Models from Claude Code** (if you used them), then uninstall the extension.
-2. Quit VS Code completely and start it again. VS Code runs the uninstall hook at that point. The hook removes the environment variable if it still points at the shim, removes `ANTHROPIC_API_KEY` if Fast Claude set it, takes Fast Claude's entries out of Claude Code's settings file, and turns the shim's fast mode off.
+2. Quit VS Code completely and start it again. VS Code runs the uninstall hook at that point. The hook removes the environment variable if it still points at the shim, removes `ANTHROPIC_API_KEY` if Fast Claude set it (on macOS that also removes the LaunchAgent once it holds no variable), takes Fast Claude's entries out of Claude Code's settings file, and turns the shim's fast mode off.
 3. Then delete `%LOCALAPPDATA%\fast-opus` (on macOS and Linux: `~/.local/share/fast-opus`). The files are kept until then because a running VS Code may still load them.
 
 ## Development
@@ -308,9 +317,9 @@ npm run test:all     # all of the above
 npm run package      # builds fast-opus-<version>.vsix
 ```
 
-- **Unit tests** run the real `@anthropic-ai/sdk` against a local mock SSE server with dummy keys. They cover request building, streaming, fallbacks and retries, the generated shim (both variants), the shim manager (with an injected environment variable setter, so the real user environment is never written), the store lock, settings validation, and the Claude Code proxy and settings file (a scripted upstream on 127.0.0.1 and temp files, never `~/.claude`).
-- **`test:sdk`** needs VS Code's Claude SDK cache (`%APPDATA%\Code\agent-host\sdk-cache\claude\<version>\<target>`, created once VS Code's built-in Claude agent has been used) and skips without it. It hard-links that cache into a temp store and runs Claude Code fully isolated (temp `HOME`, `USERPROFILE` and `CLAUDE_CONFIG_DIR`, dummy key, mock base URL), in native and in Copilot-routed session shape. It also writes the Claude Code entries to a temp settings file and checks, with VS Code's cached CLI and the Claude Code extension's CLI when that is installed, that the four rows are listed and reach the upstream as the real model with `speed: "fast"`.
-- **`test:vscode`** expects VS Code at the default install path, `C:\Program Files\Microsoft VS Code\Code.exe`. Set `FAST_OPUS_TEST_CODE_EXE` to the path of another `Code.exe` (or VS Code executable) to test against a different install. It starts that VS Code with a temp user-data dir and extensions dir and all other extensions disabled, so your own VS Code profile is not touched. The user settings point `fastOpus.baseUrl` at the mock server and turn off the built-in Claude and Codex agents. The environment is built from an allowlist with a dummy `ANTHROPIC_API_KEY`, so real credentials never reach it. In test mode the extension keeps its shim files and the Claude Code settings file it would edit under its global storage, and uses an in-memory environment variable store. *Enable Fast Mode for Claude Agent* is deliberately not run there.
+- **Unit tests** run the real `@anthropic-ai/sdk` against a local mock SSE server with dummy keys. They cover request building, streaming, fallbacks and retries, the generated shim (both variants), the shim manager (with an injected environment variable setter, so the real user environment is never written), the environment variable stores of all three OSes (PowerShell, `launchctl` and its LaunchAgent, `environment.d`; with an injected process runner and temp folders), the store lock, settings validation, and the Claude Code proxy and settings file (a scripted upstream on 127.0.0.1 and temp files, never `~/.claude`).
+- **`test:sdk`** needs VS Code's Claude SDK cache (`agent-host/sdk-cache/claude/<version>/<target>` in VS Code's user data folder: `%APPDATA%\Code`, `~/Library/Application Support/Code` or `~/.config/Code`; created once VS Code's built-in Claude agent has been used) and skips without it. It hard-links that cache into a temp store and runs Claude Code fully isolated (temp home, config and temp folders, dummy key, mock base URL), in native and in Copilot-routed session shape. It also writes the Claude Code entries to a temp settings file and checks, with VS Code's cached CLI and the Claude Code extension's CLI when that is installed, that the four rows are listed and reach the upstream as the real model with `speed: "fast"`.
+- **`test:vscode`** expects VS Code at the default install path of the OS (`%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe`, `/Applications/Visual Studio Code.app`, `/usr/share/code/code`). Set `FAST_OPUS_TEST_CODE_EXE` to the path of another VS Code executable to test against a different install. It starts that VS Code with a temp user-data dir and extensions dir and all other extensions disabled, so your own VS Code profile is not touched. The user settings point `fastOpus.baseUrl` at the mock server and turn off the built-in Claude and Codex agents. The environment is built from an allowlist with a dummy `ANTHROPIC_API_KEY`, so real credentials never reach it. In test mode the extension keeps its shim files and the Claude Code settings file it would edit under its global storage, and uses an in-memory environment variable store. *Enable Fast Mode for Claude Agent* is deliberately not run there.
 - No test makes billed API calls.
 
 ## Privacy

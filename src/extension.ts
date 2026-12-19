@@ -47,7 +47,6 @@ import { userDataPathFromGlobalStorage } from './hostPaths';
 function createMemoryUserEnvVar(): UserEnvVar {
   const values = new Map<string, string>();
   return {
-    automatic: true,
     get: async (name) => values.get(name),
     set: async (name, value) => {
       values.set(name, value);

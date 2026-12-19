@@ -8,12 +8,15 @@ export function tempSiblingPath(target: string): string {
   return `${target}.tmp.${process.pid}.${randomUUID()}`;
 }
 
-/** Writes `content` to `file` atomically: temp file in the same directory, then rename. */
-export async function writeFileAtomic(file: string, content: string | Uint8Array): Promise<void> {
+/**
+ * Writes `content` to `file` atomically: temp file in the same directory, then rename.
+ * `mode` is the permission the file gets on macOS and Linux (Windows ignores it).
+ */
+export async function writeFileAtomic(file: string, content: string | Uint8Array, options: { mode?: number } = {}): Promise<void> {
   await fsp.mkdir(path.dirname(file), { recursive: true });
   const tmp = tempSiblingPath(file);
   try {
-    await fsp.writeFile(tmp, content);
+    await fsp.writeFile(tmp, content, options.mode === undefined ? {} : { mode: options.mode });
     await renameWithRetry(tmp, file);
   } catch (err) {
     await fsp.rm(tmp, { force: true }).catch(() => undefined);

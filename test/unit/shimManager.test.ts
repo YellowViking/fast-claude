@@ -7,8 +7,8 @@ import * as path from 'node:path';
 import { after, afterEach, beforeEach, describe, it } from 'node:test';
 import * as tar from 'tar';
 import { createMemoryLogger } from '../../src/log';
-import { ClaudeAgentShimManager, SDK_ROOT_ENV_VAR, ManualEnvVarSetupError, type UserEnvVar } from '../../src/shim';
-import { createManualUserEnvVar } from '../../src/shim/envVar';
+import { ClaudeAgentShimManager, SDK_ROOT_ENV_VAR, type UserEnvVar } from '../../src/shim';
+import { createLinuxUserEnvVar, createMacUserEnvVar, macLaunchAgentFile, parseMacLaunchAgent } from '../../src/shim/envVar';
 import { compareVersions, normalizeSdkSpec, resolveNpmSdk } from '../../src/shim/npmRegistry';
 import { gcStore, isCompletedSdkDir, isHealthySdkDir, npmStoreDirFor, sdkBinaryFor, sdkEntryFor, storeDirFor, storeRootFor } from '../../src/shim/sdkStore';
 import {
@@ -53,7 +53,6 @@ function memoryEnvVar(): Fixture['envVar'] {
   const ev = {
     values,
     sets: 0,
-    automatic: true,
     get: async (n: string) => values.get(n),
     set: async (n: string, v: string) => {
       ev.sets++;
@@ -331,18 +330,15 @@ describe('ClaudeAgentShimManager state machine', () => {
     assert.equal((await m.status()).agentHostConfirmed, true);
   });
 
-  it('non-automatic env var: enable returns manual instructions as a problem', async () => {
-    const manual: UserEnvVar = {
-      automatic: false,
+  it('an environment that cannot be written fails Enable instead of reporting success', async () => {
+    const broken: UserEnvVar = {
       get: async () => undefined,
-      set: async () => { throw new ManualEnvVarSetupError('Run: launchctl setenv X Y'); },
-      unset: async () => { throw new ManualEnvVarSetupError('Run: launchctl unsetenv X'); },
+      set: async () => { throw new Error('launchctl failed: not permitted'); },
+      unset: async () => undefined,
     };
-    const m = f.manager({ envVar: manual });
-    const s = await m.enable();
-    assert.equal(s.platformSupported, false);
-    assert.equal(s.state, 'not-installed');
-    assert.ok(s.problems.includes('Run: launchctl setenv X Y'));
+    const m = f.manager({ envVar: broken });
+    await assert.rejects(m.enable(), /launchctl failed/);
+    assert.equal((await m.status()).state, 'not-installed');
   });
 
   it('unsupported platform target', async () => {
@@ -1144,17 +1140,41 @@ describe('store races, install registry and fast mode during long operations', (
     assert.equal((installs[legacy] as unknown as Record<string, unknown>).future, 'kept');
   });
 
-  it('macOS/Linux: a process that has the variable is active even when the persistent value is invisible', async () => {
+  it('macOS and Linux go through the same states as Windows, with their own store for the variable', async () => {
     await writeProduct(f.appRoot, '1.0.0', SHA_A);
     await writeVsCodeCache(f.userData, '1.0.0', SHA_A);
-    const manual = createManualUserEnvVar('darwin', f.tmp, {}, async () => ({ stdout: '', stderr: '' }));
-    const m = f.manager({ envVar: manual });
-    await m.enable();
-    f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot;
-    let s = await m.status();
-    assert.equal(s.state, 'active');
-    s = await m.disable();
-    assert.equal(s.fastMode, false);
-    assert.ok(s.problems.some((p) => p.includes('launchctl unsetenv')), 'the manual removal step is shown');
+    const session = new Map<string, string>();
+    const mac = createMacUserEnvVar({
+      homeDir: path.join(f.tmp, 'mac-home'),
+      dataDir: path.join(f.tmp, 'mac-data'),
+      env: {},
+      uid: 501,
+      execFile: async (_file, [verb, name, value]) => {
+        if (verb === 'setenv') session.set(name, value);
+        if (verb === 'unsetenv') session.delete(name);
+        return { stdout: verb === 'getenv' && session.has(name) ? `${session.get(name)}\n` : '', stderr: '' };
+      },
+    });
+    const linux = createLinuxUserEnvVar({ homeDir: path.join(f.tmp, 'linux-home'), dataDir: path.join(f.tmp, 'linux-data'), env: {} });
+    // A Windows path has backslashes, which the environment.d file cannot hold; the shim root never has them on Linux.
+    const stores = [['darwin', mac], ...(path.sep === '/' ? [['linux', linux] as const] : [])] as const;
+    for (const [platform, envVar] of stores) {
+      delete f.processEnv[SDK_ROOT_ENV_VAR];
+      const m = f.manager({ envVar });
+      let s = await m.enable();
+      assert.deepEqual([s.state, s.platformSupported, s.problems], ['pending-restart', true, []], platform);
+      assert.equal(await envVar.get(SDK_ROOT_ENV_VAR), m.shimRoot, platform);
+      // The restarted VS Code.
+      f.processEnv[SDK_ROOT_ENV_VAR] = m.shimRoot;
+      assert.equal((await m.status()).state, 'active', platform);
+      s = await m.disable();
+      assert.deepEqual([s.state, s.fastMode, s.problems], ['disabled-pending-restart', false, []], platform);
+      assert.equal(await envVar.get(SDK_ROOT_ENV_VAR), undefined, platform);
+    }
+    delete f.processEnv[SDK_ROOT_ENV_VAR];
+    const again = f.manager({ envVar: mac });
+    await again.enable();
+    const plist = macLaunchAgentFile(path.join(f.tmp, 'mac-home'));
+    assert.equal(parseMacLaunchAgent(await fsp.readFile(plist, 'utf8')).get(SDK_ROOT_ENV_VAR), again.shimRoot, 'set again at the next login');
   });
 });

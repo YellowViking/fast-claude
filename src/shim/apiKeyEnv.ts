@@ -24,12 +24,10 @@ export interface ApiKeyEnvStatus {
   user: 'absent' | 'owned' | 'foreign';
   /** This VS Code process, and so its agent host and extensions, already has a key or auth token. */
   inProcess: boolean;
-  /** False where the user environment cannot be written automatically (macOS, Linux). */
-  automatic: boolean;
 }
 
-/** 'foreign': another value is already there and was left alone. 'manual': this OS has no automatic setter. */
-export type ShareResult = 'set' | 'unchanged' | 'foreign' | 'manual';
+/** 'foreign': another value is already there and was left alone. */
+export type ShareResult = 'set' | 'unchanged' | 'foreign';
 /** 'kept': the variable exists but Fast Claude did not set it (or it was changed since). */
 export type UnshareResult = 'removed' | 'kept' | 'absent';
 
@@ -56,13 +54,11 @@ export class ApiKeyEnv {
     return {
       user: current === undefined ? 'absent' : (await this.owns(current)) ? 'owned' : 'foreign',
       inProcess: PROCESS_CREDENTIAL_VARS.some((name) => !!this.processEnv[name]),
-      automatic: this.envVar.automatic !== false,
     };
   }
 
   /** Sets the variable to `key`. Never replaces a value Fast Claude did not set. */
-  async share(key: string): Promise<ShareResult> {
-    if (this.envVar.automatic === false) return 'manual';
+  share(key: string): Promise<ShareResult> {
     return withDirLock(this.lockDir, () => this.shareLocked(key));
   }
 
@@ -85,8 +81,7 @@ export class ApiKeyEnv {
   }
 
   /** Follows a changed stored key, but only when Fast Claude set the variable. Returns whether it did. */
-  async updateIfOwned(key: string): Promise<boolean> {
-    if (this.envVar.automatic === false) return false;
+  updateIfOwned(key: string): Promise<boolean> {
     return withDirLock(this.lockDir, async () => {
       const current = await this.envVar.get(API_KEY_ENV_VAR);
       if (current === undefined || current === key || !(await this.owns(current))) return false;

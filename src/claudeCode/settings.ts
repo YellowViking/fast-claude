@@ -10,12 +10,17 @@ import { FAST_ROWS } from './rows';
 
 export const BASE_URL_ENV = 'ANTHROPIC_BASE_URL';
 /**
- * Prints the key from the environment, so the key itself is not written to the settings file.
- * The `if defined` guard matters: a bare `echo %VAR%` prints the literal text when the variable is unset.
+ * The apiKeyHelper prints the key from the environment, so the key itself is not written to the
+ * settings file. Claude Code runs the line through the system shell: cmd on Windows, /bin/sh
+ * elsewhere. With the variable unset both print nothing and succeed. On Windows the `if defined`
+ * guard matters: a bare `echo %VAR%` prints the literal text when the variable is unset.
  */
-export const API_KEY_HELPER = 'cmd /c if defined ANTHROPIC_API_KEY echo %ANTHROPIC_API_KEY%';
+const API_KEY_HELPER_WINDOWS = 'cmd /c if defined ANTHROPIC_API_KEY echo %ANTHROPIC_API_KEY%';
+const API_KEY_HELPER_POSIX = `if [ -n "$ANTHROPIC_API_KEY" ]; then printf '%s\\n' "$ANTHROPIC_API_KEY"; fi`;
+export function apiKeyHelperFor(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? API_KEY_HELPER_WINDOWS : API_KEY_HELPER_POSIX;
+}
 const MARKER_FILE = 'claude-code.json';
-const UNSUPPORTED = 'Fast Claude adds the fast models to Claude Code on Windows only. On macOS use the mac-proxy setup.';
 
 type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -45,9 +50,7 @@ export type ClaudeCodeSettingsState =
   /** The file already sends Claude Code to another address; Fast Claude leaves it alone. */
   | 'blocked'
   /** The file cannot be read as JSON; Fast Claude leaves it alone. */
-  | 'unreadable'
-  /** Not offered on this OS (macOS has mac-proxy/). */
-  | 'unsupported';
+  | 'unreadable';
 
 export interface ClaudeCodeSettingsStatus {
   state: ClaudeCodeSettingsState;
@@ -71,7 +74,7 @@ export interface ApplyOptions {
 /** A settings file Fast Claude will not change, with the reason worded for the user. */
 export class ClaudeCodeSettingsError extends Error {
   constructor(
-    readonly reason: 'blocked' | 'unreadable' | 'unsupported',
+    readonly reason: 'blocked' | 'unreadable',
     message: string,
   ) {
     super(message);
@@ -90,6 +93,7 @@ export interface ClaudeCodeSettingsOptions {
   home: string;
   /** Claude Code's user settings file. */
   file?: string;
+  /** Decides which shell the sign-in entry is written for. */
   platform?: NodeJS.Platform;
   /** The environment Claude Code is started with: an ANTHROPIC_BASE_URL there is respected like one in the file. */
   processEnv?: NodeJS.ProcessEnv;
@@ -100,7 +104,7 @@ export class ClaudeCodeSettings {
   private readonly markerPath: string;
   /** Every VS Code window has its own instance of this class; the file and the marker are changed by one at a time. */
   private readonly lockDir: string;
-  private readonly supported: boolean;
+  private readonly apiKeyHelper: string;
   private readonly processEnv: NodeJS.ProcessEnv;
 
   constructor(o: ClaudeCodeSettingsOptions) {
@@ -108,8 +112,7 @@ export class ClaudeCodeSettings {
     this.processEnv = o.processEnv ?? process.env;
     this.markerPath = path.join(o.home, MARKER_FILE);
     this.lockDir = path.join(o.home, 'claude-code.lock');
-    // The apiKeyHelper is a cmd.exe command line.
-    this.supported = (o.platform ?? process.platform) === 'win32';
+    this.apiKeyHelper = apiKeyHelperFor(o.platform);
   }
 
   /** The settings file Fast Claude's entries are in and the proxy address it points at, while they are recorded. */
@@ -121,7 +124,6 @@ export class ClaudeCodeSettings {
   async status(): Promise<ClaudeCodeSettingsStatus> {
     const marker = await this.readMarker();
     const file = marker?.file ?? this.file;
-    if (!this.supported) return { state: 'unsupported', file, rows: 0, signIn: 'none', problem: UNSUPPORTED };
     let settings: Json;
     try {
       settings = (await this.read(file)).settings;
@@ -131,7 +133,8 @@ export class ClaudeCodeSettings {
     const current = isObject(settings.env) ? settings.env[BASE_URL_ENV] : undefined;
     const ids = new Set(FAST_ROWS.map((r) => r.model));
     const rows = optionsOf(settings).filter((o) => isObject(o) && typeof o.model === 'string' && ids.has(o.model)).length;
-    const signIn = settings.apiKeyHelper === undefined ? 'none' : settings.apiKeyHelper === API_KEY_HELPER ? 'helper' : 'other';
+    const ours = settings.apiKeyHelper === this.apiKeyHelper || (marker?.apiKeyHelper !== undefined && settings.apiKeyHelper === marker.apiKeyHelper);
+    const signIn = settings.apiKeyHelper === undefined ? 'none' : ours ? 'helper' : 'other';
     if (marker && current === marker.proxyUrl) return { state: 'on', file, proxyUrl: marker.proxyUrl, rows, signIn };
     if (current !== undefined) {
       return { state: 'blocked', file, rows, signIn, problem: `${file} already sets ${BASE_URL_ENV} (${describeValue(current)}).` };
@@ -151,8 +154,7 @@ export class ClaudeCodeSettings {
    * Adds the rows, the proxy address and (with `signIn`) the apiKeyHelper. Keeps every other key, never
    * replaces a value Fast Claude did not add, and writes nothing when the file cannot be read as JSON.
    */
-  async apply(o: ApplyOptions): Promise<ClaudeCodeSettingsStatus> {
-    if (!this.supported) throw new ClaudeCodeSettingsError('unsupported', UNSUPPORTED);
+  apply(o: ApplyOptions): Promise<ClaudeCodeSettingsStatus> {
     return withDirLock(this.lockDir, () => this.applyLocked(o));
   }
 
@@ -191,8 +193,8 @@ export class ClaudeCodeSettings {
 
     const ownsHelper = marker?.apiKeyHelper !== undefined && settings.apiKeyHelper === marker.apiKeyHelper;
     if (o.signIn && (settings.apiKeyHelper === undefined || ownsHelper)) {
-      settings.apiKeyHelper = API_KEY_HELPER;
-      next.apiKeyHelper = API_KEY_HELPER;
+      settings.apiKeyHelper = this.apiKeyHelper;
+      next.apiKeyHelper = this.apiKeyHelper;
     } else if (ownsHelper) {
       delete settings.apiKeyHelper;
     }
